@@ -150,6 +150,7 @@ def prunePieceHistory(cutoff: float, confirmed: Optional[dict[str, Optional[int]
                 for table in (
                     "piece_rejection_reasons", "piece_predictions", "piece_prediction_requests",
                     "piece_images", "piece_link_images", "sent_back_pieces", "colour_strip_readings",
+                    "colour_strip_guesses",
                 ):
                     conn.execute(f"DELETE FROM {table} WHERE piece_uuid IN ({_placeholders(gone)})", gone)
                 conn.execute(f"DELETE FROM piece_records WHERE id IN ({_placeholders(ids)})", ids)
@@ -269,6 +270,12 @@ def pruneUnrecorded(cutoff: float, confirmed: Optional[dict[str, Optional[int]]]
     # Strip readings beside photos of pieces that never got a record.
     deleted += _sweepOldRows(
         "colour_strip_readings",
+        cutoff=cutoff,
+        columns="piece_uuid",
+        goes=_withoutRecord,
+    )
+    deleted += _sweepOldRows(
+        "colour_strip_guesses",
         cutoff=cutoff,
         columns="piece_uuid",
         goes=_withoutRecord,

@@ -9,6 +9,8 @@ export {
 	type PieceProblem,
 	type PieceSummary,
 	type PieceDetailEnvelope,
+	type PieceColourStrip,
+	type StripColour,
 	type PiecePrediction,
 	type PredictionAnswer,
 	type PredictionImage,

@@ -57,6 +57,10 @@ export type StripRecording = {
 	enabled: boolean;
 	recording: boolean;
 	readings: number | null;
+	// The strip's colour guesses against what the machine chose.
+	agreement: { guessed: number; compared: number; agree: number; corrected: number; agree_corrected: number } | null;
+	// Solid colours in the palette saved from Hive; 0 means no guesses.
+	palette: number;
 	recorded: number;
 	dropped: number;
 	errors: number;

@@ -55,6 +55,30 @@ export type PieceSummary = {
 	// Operator-flagged capture issues — reason codes matching Hive's
 	// piece_rejections vocabulary ("no_piece" / "multiple_pieces" / "not_lego").
 	rejection_reasons?: string[] | null;
+	// The colour strip's guess over the piece's photos, when it made one.
+	strip_guess_id?: number | null;
+	strip_guess_name?: string | null;
+};
+
+// A colour the strip's correction landed near (colour_strip.correct.nearest).
+export type StripColour = { id: number; name: string; rgb: string; distance: number; score: number };
+
+// What the colour strip made of one piece (GET /api/pieces/{uuid}
+// colour_strip): its guess over all the photos, and each photo's reading.
+export type PieceColourStrip = {
+	guess: { photos: number; corrected: [number, number, number] | null; top: StripColour[] } | null;
+	photos: {
+		seq: number;
+		frame_ts: number | null;
+		bad_tiles: number;
+		seen: [number, number, number] | null;
+		pixels: number;
+		share: number;
+		fit: { tiles: number; kind: 'mix' | 'gain' | null; error: number | null } | null;
+		corrected: [number, number, number] | null;
+		top: StripColour[];
+		note: string | null;
+	}[];
 };
 
 // One of the piece's stored images a prediction was made from: "burst" (a
@@ -98,6 +122,8 @@ export type PieceDetailEnvelope = {
 	detail_available: boolean;
 	// Every prediction made for the piece, the live ones first.
 	predictions?: PiecePrediction[];
+	// How the colour strip read beside each photo; null when nothing was recorded.
+	colour_strip?: PieceColourStrip | null;
 };
 
 export type PiecesListResponse = {

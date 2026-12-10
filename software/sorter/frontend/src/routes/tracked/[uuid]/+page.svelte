@@ -10,6 +10,7 @@
 	import ReclassifyPanel from '$lib/components/ReclassifyPanel.svelte';
 	import PieceOverview from '$lib/components/pieces/PieceOverview.svelte';
 	import PiecePredictions from '$lib/components/pieces/PiecePredictions.svelte';
+	import PieceColourStrip from '$lib/components/pieces/PieceColourStrip.svelte';
 	import PieceProblems from '$lib/components/pieces/PieceProblems.svelte';
 	import Alert from '$lib/components/ui/Alert.svelte';
 	import Badge from '$lib/components/ui/Badge.svelte';
@@ -37,6 +38,7 @@
 		findLegoColor,
 		pieceStore,
 		type PieceDetailEnvelope,
+		type PieceColourStrip as PieceColourStripData,
 		type PiecePrediction,
 		type PieceSummary,
 		type PredictionImage
@@ -96,6 +98,8 @@
 	let _diskImages = $state<DisplayImage[]>([]);
 	// Every prediction made for the piece, from every source.
 	let _predictions = $state<PiecePrediction[]>([]);
+	// What the colour strip made of the piece; null when it recorded nothing.
+	let _strip = $state<PieceColourStripData | null>(null);
 
 	let _refetchedForUpdatedAt = 0;
 	let _refetchTimer: ReturnType<typeof setTimeout> | null = null;
@@ -116,6 +120,7 @@
 		_summary = null;
 		_diskImages = [];
 		_predictions = [];
+		_strip = null;
 		_refetchedForUpdatedAt = 0;
 		if (_refetchTimer !== null) {
 			clearTimeout(_refetchTimer);
@@ -152,6 +157,7 @@
 				const env = (await res.json()) as PieceDetailEnvelope;
 				if (targetUuid !== uuid) return;
 				_predictions = env.predictions ?? [];
+				_strip = env.colour_strip ?? null;
 				_summary = env.summary ?? null;
 				if (env.detail_available && env.detail) {
 					_fetchedPiece = env.detail;
@@ -178,6 +184,10 @@
 
 	// A predicted-from image, from the piece in memory or the images on disk;
 	// null once it has aged out.
+	function stripPhotoSrc(seq: number): string | null {
+		return predictionImageSrc({ set: 'burst', seq, channel: 4 });
+	}
+
 	function predictionImageSrc(image: PredictionImage): string | null {
 		const link = image.set === 'link';
 		if (_fetchedPiece) {
@@ -919,6 +929,15 @@
 					/>
 				{/if}
 
+				{#if _strip}
+					<PieceColourStrip
+						strip={_strip}
+						summary={_summary}
+						photoSrc={stripPhotoSrc}
+						onZoom={(src, label) => (zoomImage = { src, label })}
+					/>
+				{/if}
+
 				<Panel flush>
 					<div class="divide-y divide-line">
 						{#if diskOtherThumbs.length > 0}
@@ -986,6 +1005,15 @@
 				<PiecePredictions
 					predictions={_predictions}
 					imageSrc={predictionImageSrc}
+					onZoom={(src, label) => (zoomImage = { src, label })}
+				/>
+			{/if}
+
+			{#if _strip}
+				<PieceColourStrip
+					strip={_strip}
+					summary={_summary}
+					photoSrc={stripPhotoSrc}
 					onZoom={(src, label) => (zoomImage = { src, label })}
 				/>
 			{/if}

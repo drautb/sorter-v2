@@ -112,6 +112,15 @@
 	// piece's page (unshipped burst frames and link-match candidates are many).
 	const shown = $derived(sorted.filter((img) => img.used));
 	const lego_color = $derived(findLegoColor(piece.color_id, piece.color_name));
+	// The colour strip's guess, shown when it differs from the piece's colour
+	// (a person's correction, else the machine's).
+	const pieceColour = $derived(piece.color_corrected_id ?? piece.color_id);
+	const stripDisagrees = $derived(
+		piece.strip_guess_id != null && /^[1-9]\d*$/.test(pieceColour ?? '') && String(piece.strip_guess_id) !== pieceColour
+	);
+	const stripColour = $derived(
+		stripDisagrees ? findLegoColor(String(piece.strip_guess_id), piece.strip_guess_name ?? null) : null
+	);
 	const value = $derived(formatEstValue(piece.est_value));
 	const bin = $derived(formatBin(piece.bin));
 	const when = $derived(formatWhen(piece.seen_at));
@@ -269,6 +278,19 @@
 						<ColorChip name={lego_color.name} rgb={lego_color.hex} class="text-sm text-ink" />
 					{:else if piece.color_name && piece.color_name !== 'Any Color'}
 						<Badge>{piece.color_name}</Badge>
+					{/if}
+					{#if stripDisagrees}
+						<span
+							class="flex items-center gap-1.5 text-sm text-warning-ink"
+							title="The colour strip's guess differs from the piece's colour"
+						>
+							Strip:
+							<ColorChip
+								name={stripColour?.name ?? piece.strip_guess_name ?? String(piece.strip_guess_id)}
+								rgb={stripColour?.hex ?? null}
+								class="text-sm text-ink"
+							/>
+						</span>
 					{/if}
 					{#if typeof piece.confidence === 'number'}
 						<span

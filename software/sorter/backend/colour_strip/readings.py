@@ -1,8 +1,11 @@
 """The strip's readings beside each piece photo: how the eight tiles and the
-piece read in the frame the photo was cut from, one row per photo.
+piece read in the frame the photo was cut from, one row per photo, with the
+piece's colour corrected by that frame's tiles and the solid colours nearest
+it (colour_strip.correct). colour_strip_guesses holds each piece's guess over
+all its photos: the median of their corrected colours, matched again.
 
-The table lives with the piece tables (created by piece_records' schema) and
-goes with its piece when retention removes it. Nothing here is sent to Hive;
+Both tables live with the piece tables (created by piece_records' schema) and
+go with their piece when retention removes it. Nothing here is sent to Hive;
 the readings are exported from the settings page.
 """
 
@@ -16,10 +19,12 @@ from dataclasses import dataclass
 from typing import Any, Iterator, Optional
 
 import db
+import numpy as np
 
 from .model import TILES, Reading, readingToDict
 
 TABLE = "colour_strip_readings"
+GUESSES = "colour_strip_guesses"
 # Short names for the export's column headings.
 SHORT = {
     "Red": "red", "Yellow": "yellow", "Green": "green", "Blue": "blue", "White": "white",
@@ -52,6 +57,32 @@ def createTables(conn: sqlite3.Connection) -> None:
         ")"
     )
     conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{TABLE}_uuid ON {TABLE}(piece_uuid)")
+    db.add_columns(conn, TABLE, {
+        # The correction: how many tiles it was fitted to, and how far those
+        # tiles still were from their colours (mean delta E) once corrected.
+        "fit_tiles": "INTEGER NOT NULL DEFAULT 0",
+        # "mix" (3 x 4) or "gain" (per channel, too few coloured tiles).
+        "fit_kind": "TEXT",
+        "fit_error": "REAL",
+        "corrected_r": "REAL", "corrected_g": "REAL", "corrected_b": "REAL",
+        "guess_id": "INTEGER", "guess_name": "TEXT", "guess_distance": "REAL",
+        # JSON: the nearest few, nearest first.
+        "guess_top": "TEXT",
+        # Why there is no guess, when there is none.
+        "guess_note": "TEXT",
+    })
+    conn.execute(
+        f"CREATE TABLE IF NOT EXISTS {GUESSES} ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "piece_uuid TEXT NOT NULL UNIQUE, "
+        "created_at REAL NOT NULL, "
+        "updated_at REAL NOT NULL, "
+        # Photos with a guess that went into it.
+        "photos INTEGER NOT NULL, "
+        "corrected_r REAL, corrected_g REAL, corrected_b REAL, "
+        "guess_id INTEGER, guess_name TEXT, guess_distance REAL, guess_top TEXT"
+        ")"
+    )
 
 
 def _connection():
@@ -70,6 +101,9 @@ class Row:
     tiles: list[tuple[Optional[Reading], list[str]]]
     piece: Optional[Reading]
     piece_share: float
+    correction: Any = None  # correct.Correction
+    guess: Any = None  # correct.Guess
+    note: Optional[str] = None
 
 
 def _r(v: float) -> float:
@@ -82,22 +116,135 @@ def insert(row: Row) -> None:
         for t, (r, flags) in zip(TILES, row.tiles)
     ]
     bad = sum(1 for _r_, flags in row.tiles if "missing" in flags or "blocked" in flags)
-    p = row.piece
+    p, c, g = row.piece, row.correction, row.guess
+    best = g.top[0] if g is not None and g.top else None
+    extra = (
+        len(c.tiles) if c is not None else 0,
+        c.kind if c is not None else None,
+        _r(c.error) if c is not None else None,
+        *(g.rgb if g is not None else (None, None, None)),
+        best["id"] if best else None, best["name"] if best else None, best["distance"] if best else None,
+        json.dumps(g.top, separators=(",", ":")) if g is not None else None,
+        row.note,
+    )
     values = (
         row.piece_uuid, int(row.seq), float(row.created_at), row.frame_ts, float(row.found_at),
         json.dumps(tiles, separators=(",", ":")), bad,
         *((_r(p.rgb[0]), _r(p.rgb[1]), _r(p.rgb[2]), _r(p.lab[0]), _r(p.lab[1]), _r(p.lab[2]),
            _r(p.spread), _r(p.saturated)) if p is not None else (None,) * 8),
-        p.pixels if p is not None else 0, _r(row.piece_share),
+        p.pixels if p is not None else 0, _r(row.piece_share), *extra,
     )
     with _connection() as conn:
         conn.execute(
             f"INSERT OR REPLACE INTO {TABLE} (piece_uuid, seq, created_at, frame_ts, found_at, tiles, bad_tiles, "
             "piece_r, piece_g, piece_b, piece_l, piece_a, piece_lab_b, piece_spread, piece_saturated, "
-            "piece_pixels, piece_share) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "piece_pixels, piece_share, fit_tiles, fit_kind, fit_error, corrected_r, corrected_g, corrected_b, "
+            "guess_id, guess_name, guess_distance, guess_top, guess_note) "
+            f"VALUES ({', '.join('?' for _ in values)})",
             values,
         )
         conn.commit()
+
+
+def updatePiece(piece_uuid: str, colours: list[dict[str, Any]], now: float) -> None:
+    """The piece's guess over every photo of it with one: the median of their
+    corrected colours, matched again."""
+    from .correct import nearest
+
+    with _connection() as conn:
+        rows = conn.execute(
+            f"SELECT corrected_r, corrected_g, corrected_b FROM {TABLE} "
+            "WHERE piece_uuid = ? AND corrected_r IS NOT NULL",
+            (piece_uuid,),
+        ).fetchall()
+        if not rows:
+            return
+        rgb = [float(v) for v in np.median(np.array([tuple(r) for r in rows], dtype=float), axis=0)]
+        top = nearest(rgb, colours)
+        best = top[0] if top else {}
+        conn.execute(
+            f"INSERT INTO {GUESSES} (piece_uuid, created_at, updated_at, photos, corrected_r, corrected_g, "
+            "corrected_b, guess_id, guess_name, guess_distance, guess_top) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(piece_uuid) DO UPDATE SET updated_at = excluded.updated_at, photos = excluded.photos, "
+            "corrected_r = excluded.corrected_r, corrected_g = excluded.corrected_g, corrected_b = excluded.corrected_b, "
+            "guess_id = excluded.guess_id, guess_name = excluded.guess_name, "
+            "guess_distance = excluded.guess_distance, guess_top = excluded.guess_top",
+            (piece_uuid, now, now, len(rows), *(round(v, 2) for v in rgb), best.get("id"), best.get("name"),
+             best.get("distance"), json.dumps(top, separators=(",", ":"))),
+        )
+        conn.commit()
+
+
+def forPiece(piece_uuid: str) -> Optional[dict[str, Any]]:
+    """What the strip made of one piece, for its page: the guess over its
+    photos, and per photo the piece's colour as seen and as corrected, the
+    guess, how the correction was fitted, and why there was no guess. None
+    when nothing was recorded for the piece."""
+    with _connection() as conn:
+        rows = conn.execute(
+            f"SELECT seq, frame_ts, bad_tiles, piece_r, piece_g, piece_b, piece_pixels, piece_share, "
+            "fit_tiles, fit_kind, fit_error, corrected_r, corrected_g, corrected_b, guess_id, guess_name, "
+            f"guess_distance, guess_top, guess_note FROM {TABLE} WHERE piece_uuid = ? ORDER BY seq",
+            (piece_uuid,),
+        ).fetchall()
+        if not rows:
+            return None
+        g = conn.execute(
+            f"SELECT photos, corrected_r, corrected_g, corrected_b, guess_id, guess_name, guess_distance, guess_top "
+            f"FROM {GUESSES} WHERE piece_uuid = ?",
+            (piece_uuid,),
+        ).fetchone()
+
+    def rgb(*values: Any) -> Optional[list[float]]:
+        return [float(v) for v in values] if all(v is not None for v in values) else None
+
+    photos = [
+        {
+            "seq": int(r["seq"]),
+            "frame_ts": r["frame_ts"],
+            "bad_tiles": int(r["bad_tiles"]),
+            "seen": rgb(r["piece_r"], r["piece_g"], r["piece_b"]),
+            "pixels": int(r["piece_pixels"]),
+            "share": float(r["piece_share"]),
+            "fit": {"tiles": int(r["fit_tiles"]), "kind": r["fit_kind"], "error": r["fit_error"]}
+            if r["fit_tiles"] else None,
+            "corrected": rgb(r["corrected_r"], r["corrected_g"], r["corrected_b"]),
+            "top": json.loads(r["guess_top"]) if r["guess_top"] else [],
+            "note": r["guess_note"],
+        }
+        for r in rows
+    ]
+    guess = None
+    if g is not None and g["guess_id"] is not None:
+        guess = {
+            "photos": int(g["photos"]),
+            "corrected": rgb(g["corrected_r"], g["corrected_g"], g["corrected_b"]),
+            "top": json.loads(g["guess_top"]) if g["guess_top"] else [],
+        }
+    return {"guess": guess, "photos": photos}
+
+
+def agreement() -> dict[str, int]:
+    """How the pieces' guesses compare with what the machine chose: pieces
+    with a guess and a record, how many match its colour, and of those a
+    person corrected, how many match the correction."""
+    with _connection() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*), "
+            "COALESCE(SUM(CAST(g.guess_id AS TEXT) = r.color_id), 0), "
+            "COALESCE(SUM(r.color_corrected_id IS NOT NULL), 0), "
+            "COALESCE(SUM(CAST(g.guess_id AS TEXT) = CAST(r.color_corrected_id AS TEXT)), 0) "
+            f"FROM {GUESSES} g JOIN piece_records r ON r.uuid = g.piece_uuid "
+            "WHERE g.guess_id IS NOT NULL AND r.color_id IS NOT NULL"
+        ).fetchone()
+        guessed = int(conn.execute(f"SELECT COUNT(*) FROM {GUESSES} WHERE guess_id IS NOT NULL").fetchone()[0])
+    return {
+        "guessed": guessed,
+        "compared": int(row[0]),
+        "agree": int(row[1]),
+        "corrected": int(row[2]),
+        "agree_corrected": int(row[3]),
+    }
 
 
 def count() -> int:
@@ -126,8 +273,10 @@ def iterExport(after_id: int = 0, batch: int = 500) -> Iterator[dict[str, Any]]:
         with _connection() as conn:
             rows = conn.execute(
                 f"SELECT c.*, r.color_id, r.color_name, r.color_provider, r.color_corrected_id, r.part_id, "
-                "i.used AS image_used "
+                "i.used AS image_used, g.photos AS piece_guess_photos, g.guess_id AS piece_guess_id, "
+                "g.guess_name AS piece_guess_name, g.guess_distance AS piece_guess_distance "
                 f"FROM {TABLE} c "
+                f"LEFT JOIN {GUESSES} g ON g.piece_uuid = c.piece_uuid "
                 "LEFT JOIN piece_records r ON r.uuid = c.piece_uuid "
                 "LEFT JOIN piece_images i ON i.piece_uuid = c.piece_uuid AND i.seq = c.seq "
                 "WHERE c.id > ? ORDER BY c.id LIMIT ?",
@@ -137,6 +286,7 @@ def iterExport(after_id: int = 0, batch: int = 500) -> Iterator[dict[str, Any]]:
             for row in rows:
                 item = dict(row)
                 item["tiles"] = json.loads(item["tiles"])
+                item["guess_top"] = json.loads(item["guess_top"]) if item.get("guess_top") else None
                 item["brickognize_color"] = _topColour(conn, item["piece_uuid"], "brickognize")
                 item["hosted_color"] = _topColour(conn, item["piece_uuid"], "hive_basically")
                 out.append(item)
@@ -153,12 +303,15 @@ def jsonLine(item: dict[str, Any]) -> str:
 _PIECE = ["piece_r", "piece_g", "piece_b", "piece_l", "piece_a", "piece_lab_b", "piece_spread",
           "piece_saturated", "piece_pixels", "piece_share"]
 _HEAD = ["id", "piece_uuid", "seq", "created_at", "frame_ts", "found_at", "bad_tiles"]
+_GUESS = ["fit_tiles", "fit_kind", "fit_error", "corrected_r", "corrected_g", "corrected_b", "guess_id", "guess_name",
+          "guess_distance", "guess_note", "piece_guess_photos", "piece_guess_id", "piece_guess_name",
+          "piece_guess_distance"]
 _TAIL = ["color_id", "color_name", "color_provider", "color_corrected_id", "part_id", "image_used"]
 
 
 def csvHeader() -> list[str]:
     tiles = [f"{SHORT[t.name]}_{k}" for t in TILES for k in ("r", "g", "b", "l", "a", "lab_b", "spread", "saturated", "flags")]
-    return _HEAD + _PIECE + tiles + _TAIL + ["brickognize_color_id", "brickognize_color_score", "hosted_color_id", "hosted_color_score"]
+    return _HEAD + _PIECE + _GUESS + tiles + _TAIL + ["brickognize_color_id", "brickognize_color_score", "hosted_color_id", "hosted_color_score"]
 
 
 def csvRow(item: dict[str, Any]) -> list[Any]:
@@ -172,7 +325,7 @@ def csvRow(item: dict[str, Any]) -> list[Any]:
         tiles.append(" ".join(tile.get("flags") or []))
     b, h = item.get("brickognize_color") or {}, item.get("hosted_color") or {}
     return (
-        [item.get(k) for k in _HEAD + _PIECE]
+        [item.get(k) for k in _HEAD + _PIECE + _GUESS]
         + tiles
         + [item.get(k) for k in _TAIL]
         + [b.get("id"), b.get("score"), h.get("id"), h.get("score")]

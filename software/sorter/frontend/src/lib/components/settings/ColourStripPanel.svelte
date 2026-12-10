@@ -5,7 +5,8 @@
 	the strip can be trusted. The tiles are found by the machine, not placed:
 	what a person can change is the search's settings, and then search again.
 	Below, the shadow recording: the strip and the piece read beside every C4
-	photo, its switch, its exports, and the machine's own searches.
+	photo, the piece's colour as the strip corrects it against the colour the
+	machine chose, its switch, its exports, and the machine's own searches.
 	Backend: server/routers/colour_strip.py.
 -->
 <script lang="ts">
@@ -133,6 +134,10 @@
 
 	function flagsOf(name: string): string[] {
 		return liveTiles?.find((t) => t.name === name)?.flags ?? detection?.tile_flags[name] ?? [];
+	}
+
+	function share(n: number, of: number): string {
+		return of > 0 ? `${Math.round((100 * n) / of)}%` : '–';
 	}
 
 	function foundAt(ts: number): string {
@@ -421,11 +426,32 @@
 						<span class="num">{recording.errors}</span> failed
 					</span>
 				{/if}
+				{#if recording.agreement && recording.agreement.compared > 0}
+					{@const a = recording.agreement}
+					<span class="text-ink">
+						Same colour as the machine on <span class="num">{a.agree}</span> of
+						<span class="num">{a.compared}</span> pieces (<span class="num">{share(a.agree, a.compared)}</span>)
+					</span>
+					{#if a.corrected > 0}
+						<span class="text-ink">
+							and a person's correction on <span class="num">{a.agree_corrected}</span> of
+							<span class="num">{a.corrected}</span>
+						</span>
+					{/if}
+				{/if}
 				<span class="ml-auto flex gap-2">
 					<Button size="sm" icon={Download} href={exportUrl('csv')} download>CSV</Button>
 					<Button size="sm" icon={Download} href={exportUrl('jsonl')} download>JSON lines</Button>
 				</span>
 			</div>
+			{#if recording.palette === 0}
+				<div class="px-(--pad-panel) py-3">
+					<Alert tone="info">
+						Readings are kept, but no colour is guessed until the machine has the BrickLink palette. It is saved
+						the first time Hive answers, and used from then on without Hive.
+					</Alert>
+				</div>
+			{/if}
 			<Disclosure
 				title="Searches"
 				help="The latest searches, by hand or by the machine when the tiles stop reading as they did."

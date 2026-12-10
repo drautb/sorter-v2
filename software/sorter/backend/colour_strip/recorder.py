@@ -26,7 +26,7 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 
-from . import readings, store
+from . import correct, readings, store
 from .finder import FindResult, find, readPixels, readQuad, tileFlags
 from .frames import NoFrames, recentFrames
 from .model import Detection
@@ -102,6 +102,7 @@ class Recorder:
         self.errors = 0
         self.last_error: Optional[str] = None
         self.last_mismatch: Optional[tuple[int, int]] = None
+        self._colours: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------ the strip
 
@@ -193,6 +194,7 @@ class Recorder:
             reading = readQuad(patch[0], patch[1], tile.name) if patch is not None else None
             tiles.append((reading, tileFlags(reading, detection.settings, ref)))
         piece, share = readPiece(crop)
+        correction, made, note = self._guess(tiles, piece)
         readings.insert(
             readings.Row(
                 piece_uuid=piece_uuid,
@@ -203,11 +205,31 @@ class Recorder:
                 tiles=tiles,
                 piece=piece,
                 piece_share=share,
+                correction=correction,
+                guess=made,
+                note=note,
             )
         )
+        if made is not None:
+            readings.updatePiece(piece_uuid, self._colours, self._clock())
         self.recorded += 1
         off = sum(1 for _r, flags in tiles if "missing" in flags or "blocked" in flags) >= OFF_TILES
         self._watch(off)
+
+    def _guess(self, tiles, piece):
+        """The frame's correction, the piece's guess, and why there is none."""
+        self._colours = correct.palette()
+        if not self._colours:
+            return None, None, "No colour palette saved yet: it is saved the first time Hive answers."
+        correction, why = correct.fit(
+            [r for r, _f in tiles], [f for _r, f in tiles], correct.tileTargets(self._colours)
+        )
+        if correction is None:
+            return None, None, why
+        if piece is None or piece.pixels < correct.MIN_PIECE_PIXELS:
+            n = piece.pixels if piece is not None else 0
+            return correction, None, f"Only {n} piece pixels told from the background."
+        return correction, correct.guess(piece.rgb, correction, self._colours), None
 
     def _watch(self, off: bool) -> None:
         now = self._clock()
@@ -270,13 +292,16 @@ class Recorder:
             }
         try:
             count = readings.count()
+            agreement = readings.agreement()
         except Exception as exc:
             self._fail(exc)
-            count = None
+            count, agreement = None, None
         return {
             "enabled": self._enabled,
             "recording": self._enabled and self._detection is not None,
             "readings": count,
+            "agreement": agreement,
+            "palette": len(correct.palette()),
             "recorded": self.recorded,
             "dropped": self.dropped,
             "errors": self.errors,

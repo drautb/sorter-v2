@@ -11,7 +11,8 @@
 		pieceFilterKeys,
 		reviewedOptions,
 		sortOptions,
-		statusOptions
+		statusOptions,
+		stripOptions
 	} from '$lib/records/piece-filters';
 	import type { RecordsList } from '$lib/records/records-list.svelte';
 	import { getBinChoices, type BinChoice } from '$lib/training/api';
@@ -198,6 +199,14 @@
 				value={filters.reviewed ?? ''}
 				options={reviewedOptions}
 				onchange={(reviewed) => list.setFilters({ reviewed: reviewed || null })}
+			/>
+			<Select
+				size="sm"
+				label="Colour strip"
+				class="min-w-[9rem] flex-1 sm:w-40 sm:flex-none"
+				value={filters.strip ?? ''}
+				options={stripOptions}
+				onchange={(strip) => list.setFilters({ strip: strip || null })}
 			/>
 			<Select
 				size="sm"

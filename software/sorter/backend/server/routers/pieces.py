@@ -93,6 +93,9 @@ class PieceSummary(BaseModel):
     # Operator-flagged capture issues — reason codes matching Hive's
     # piece_rejections vocabulary ("no_piece" / "multiple_pieces" / "not_lego").
     rejection_reasons: List[str] = []
+    # The colour strip's guess over the piece's photos (colour_strip), if any.
+    strip_guess_id: Optional[int] = None
+    strip_guess_name: Optional[str] = None
 
 
 class PiecesListResponse(BaseModel):
@@ -148,6 +151,10 @@ class PieceDetailResponse(BaseModel):
     # first, then each later run's; empty for pieces classified before they
     # were kept.
     predictions: List[PiecePrediction] = []
+    # How the colour strip read beside each photo of the piece and what it
+    # makes of the piece's colour (colour_strip.readings.forPiece); None when
+    # nothing was recorded for it.
+    colour_strip: Optional[Dict[str, Any]] = None
 
 
 class PiecesOverviewResponse(BaseModel):
@@ -206,6 +213,12 @@ def _validateSort(sort: str) -> str:
     return sort
 
 
+def piece_records_strip_filters() -> tuple[str, ...]:
+    import piece_records
+
+    return tuple(piece_records.STRIP_FILTERS)
+
+
 class PieceFilters:
     """Which pieces a listing or an export is of: one set of query parameters for
     both, so the export is the list.
@@ -216,7 +229,9 @@ class PieceFilters:
     separated. sorting_run_id and lot_id are the operator's runs and lots (not
     run_id, which is the backend process that saw the piece); a lot is the pieces
     of the runs that add to it. reviewed is whether the operator has answered
-    any question about the piece. bin_x, bin_y and bin_z, all three, are a bin."""
+    any question about the piece. bin_x, bin_y and bin_z, all three, are a bin.
+    strip is the colour strip's guess: "guessed", "agrees" or "disagrees" with
+    the piece's colour (a person's correction, else the machine's)."""
 
     def __init__(
         self,
@@ -234,6 +249,7 @@ class PieceFilters:
         sorting_run_id: Optional[str] = None,
         lot_id: Optional[str] = None,
         reviewed: Optional[bool] = None,
+        strip: Optional[str] = None,
         sort: str = "recent",
     ) -> None:
         self.status = status
@@ -248,6 +264,9 @@ class PieceFilters:
         self.sorting_run_id = sorting_run_id
         self.lot_id = lot_id
         self.reviewed = reviewed
+        if strip is not None and strip not in piece_records_strip_filters():
+            raise HTTPException(status_code=400, detail=f"strip must be one of {', '.join(piece_records_strip_filters())}")
+        self.strip = strip
         self.sort = _validateSort(sort)
 
     def kwargs(self) -> Dict[str, Any]:
@@ -275,6 +294,7 @@ class PieceFilters:
             "bin_ref": self.bin_ref,
             "seen_ranges": seen_ranges,
             "reviewed": self.reviewed,
+            "strip": self.strip,
             "sort": self.sort,
         }
 
@@ -794,6 +814,15 @@ def _summaryFromMemory(gc: Any, payload: Dict[str, Any]) -> PieceSummary:
     )
 
 
+def _colourStrip(uuid: str) -> Optional[Dict[str, Any]]:
+    from colour_strip import readings
+
+    try:
+        return readings.forPiece(uuid)
+    except Exception:
+        return None  # the strip's readings never stop a piece's page
+
+
 @router.get("/api/pieces/{uuid}", response_model=PieceDetailResponse)
 def getPiece(uuid: str) -> PieceDetailResponse:
     import piece_image_store
@@ -822,6 +851,7 @@ def getPiece(uuid: str) -> PieceDetailResponse:
                     detail=detail,
                     detail_available=True,
                     predictions=[PiecePrediction(**p) for p in piece_predictions.recent(uuid)],
+                    colour_strip=_colourStrip(uuid),
                 )
 
     summary = piece_records.getPieceSummaryByUuid(gc, uuid)
@@ -837,6 +867,7 @@ def getPiece(uuid: str) -> PieceDetailResponse:
         detail=None,
         detail_available=False,
         predictions=[PiecePrediction(**p) for p in piece_predictions.listForPiece(uuid)],
+        colour_strip=_colourStrip(uuid),
     )
 
 

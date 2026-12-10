@@ -596,8 +596,24 @@ _SUMMARY_SELECT = (
     f"SELECT {_SUMMARY_COLUMNS}, "
     "EXISTS(SELECT 1 FROM piece_images pi WHERE pi.piece_uuid = piece_records.uuid) AS has_images, "
     "(SELECT GROUP_CONCAT(r.reason) FROM piece_rejection_reasons r "
-    "WHERE r.piece_uuid = piece_records.uuid) AS rejection_reasons FROM piece_records"
+    "WHERE r.piece_uuid = piece_records.uuid) AS rejection_reasons, "
+    "(SELECT g.guess_id FROM colour_strip_guesses g WHERE g.piece_uuid = piece_records.uuid) AS strip_guess_id, "
+    "(SELECT g.guess_name FROM colour_strip_guesses g WHERE g.piece_uuid = piece_records.uuid) AS strip_guess_name "
+    "FROM piece_records"
 )
+
+# The colour strip's guess against the piece's colour: a person's correction,
+# else what the machine chose (colour_strip.readings). "guessed" is any guess.
+_PIECE_COLOUR = "COALESCE(piece_records.color_corrected_id, piece_records.color_id)"
+_STRIP_GUESSED = (
+    "EXISTS (SELECT 1 FROM colour_strip_guesses g WHERE g.piece_uuid = piece_records.uuid "
+    "AND g.guess_id IS NOT NULL"
+)
+STRIP_FILTERS = {
+    "guessed": _STRIP_GUESSED + ")",
+    "agrees": _STRIP_GUESSED + f" AND CAST(g.guess_id AS TEXT) = {_PIECE_COLOUR})",
+    "disagrees": _STRIP_GUESSED + f" AND {_PIECE_COLOUR} GLOB '[1-9]*' AND CAST(g.guess_id AS TEXT) != {_PIECE_COLOUR})",
+}
 
 
 def _writeRejectionReasons(
@@ -673,6 +689,9 @@ def _rowToSummary(gc: Any, row: sqlite3.Row) -> dict[str, Any]:
         "color_provider": row["color_provider"],
         "mold_provider": row["mold_provider"],
         "rejection_reasons": _splitRejectionReasons(row["rejection_reasons"]),
+        # The colour strip's guess over the piece's photos, if it made one.
+        "strip_guess_id": row["strip_guess_id"],
+        "strip_guess_name": row["strip_guess_name"],
     }
 
 
@@ -708,6 +727,7 @@ def _buildFilters(
     bin_ref: Optional[tuple[int, int, int]] = None,
     seen_ranges: Optional[list[tuple[float, Optional[float]]]] = None,
     reviewed: Optional[bool] = None,
+    strip: Optional[str] = None,
 ) -> tuple[list[str], list[Any]]:
     clauses: list[str] = []
     params: list[Any] = []
@@ -768,6 +788,8 @@ def _buildFilters(
         clauses.append(
             "correction_updated_at IS NOT NULL" if reviewed else "correction_updated_at IS NULL"
         )
+    if strip is not None:
+        clauses.append(STRIP_FILTERS[strip])
     return clauses, params
 
 
@@ -789,6 +811,7 @@ def listPieces(
     bin_ref: Optional[tuple[int, int, int]] = None,
     seen_ranges: Optional[list[tuple[float, Optional[float]]]] = None,
     reviewed: Optional[bool] = None,
+    strip: Optional[str] = None,
     sort: str = "recent",
 ) -> dict[str, Any]:
     """One page of the records, newest first (or oldest first), of the pieces that
@@ -818,6 +841,7 @@ def listPieces(
         bin_ref=bin_ref,
         seen_ranges=seen_ranges,
         reviewed=reviewed,
+        strip=strip,
     )
     ascending = sort != "recent"
     order = "id ASC" if ascending else "id DESC"
@@ -901,6 +925,7 @@ def iterPieceSummaries(
     bin_ref: Optional[tuple[int, int, int]] = None,
     seen_ranges: Optional[list[tuple[float, Optional[float]]]] = None,
     reviewed: Optional[bool] = None,
+    strip: Optional[str] = None,
     sort: str = "recent",
     chunk_size: int = 1000,
 ) -> Iterator[dict[str, Any]]:
@@ -919,6 +944,7 @@ def iterPieceSummaries(
         bin_ref=bin_ref,
         seen_ranges=seen_ranges,
         reviewed=reviewed,
+        strip=strip,
     )
     if anchor is not None:
         clauses.append("id <= ?")

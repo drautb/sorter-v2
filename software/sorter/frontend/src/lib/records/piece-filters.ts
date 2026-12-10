@@ -12,6 +12,7 @@ export const pieceFilterKeys = [
 	'from',
 	'to',
 	'reviewed',
+	'strip',
 	'sort'
 ] as const;
 
@@ -28,6 +29,15 @@ export const reviewedOptions = [
 	{ value: '', label: 'Any review' },
 	{ value: 'yes', label: 'Reviewed' },
 	{ value: 'no', label: 'Not reviewed' }
+];
+
+// The colour strip's guess against the piece's colour (a person's correction,
+// else the machine's).
+export const stripOptions = [
+	{ value: '', label: 'Any strip guess' },
+	{ value: 'disagrees', label: 'Strip disagrees' },
+	{ value: 'agrees', label: 'Strip agrees' },
+	{ value: 'guessed', label: 'Strip guessed' }
 ];
 
 export const sortOptions = [
@@ -75,6 +85,9 @@ export function toPieceQuery(filters: Record<string, string>): Record<string, st
 	if (to) query.date_to = to;
 	if (filters.reviewed === 'yes') query.reviewed = 'true';
 	if (filters.reviewed === 'no') query.reviewed = 'false';
+	if (filters.strip && stripOptions.some((o) => o.value && o.value === filters.strip)) {
+		query.strip = filters.strip;
+	}
 	if (filters.sort === 'oldest') query.sort = 'oldest';
 	return query;
 }
