@@ -29,6 +29,7 @@
 		pointsAttr,
 		readingHex,
 		saveStripSettings,
+		stripLabels,
 		type StripCheck,
 		type StripLive,
 		type StripSettings,
@@ -71,9 +72,6 @@
 		{ key: 'frames', label: 'Frames combined', info: 'How many recent frames a search combines, so a moving piece averages out.' }
 	];
 
-	// On the picture, where eight names side by side would run together.
-	const SHORT: Record<string, string> = { 'Light Bluish Gray': 'LBG', 'Dark Bluish Gray': 'DBG' };
-
 	const FLAG_TEXT: Record<string, string> = {
 		missing: 'No pixels',
 		saturated: 'Saturated',
@@ -100,6 +98,7 @@
 		!!draft && !!strip && SETTINGS.some(({ key }) => Number(draft![key]) !== strip!.settings[key])
 	);
 	const labelPx = $derived(detection ? Math.max(12, detection.frame[0] / 110) : 12);
+	const labels = $derived(detection ? stripLabels(detection, labelPx) : []);
 
 	function flagsOf(name: string): string[] {
 		return liveTiles?.find((t) => t.name === name)?.flags ?? detection?.tile_flags[name] ?? [];
@@ -206,9 +205,8 @@
 						preserveAspectRatio="xMidYMid meet"
 						aria-hidden="true"
 					>
-						{#each detection.tiles as tile, i (tile.name)}
+						{#each detection.tiles as tile (tile.name)}
 							{@const flagged = flagsOf(tile.name).length > 0}
-							{@const ys = tile.box.map((p) => p[1])}
 							<polygon
 								points={pointsAttr(tile.box)}
 								fill="none"
@@ -222,15 +220,25 @@
 								stroke-dasharray="{labelPx / 3} {labelPx / 3}"
 								stroke-width={labelPx / 8}
 							/>
+						{/each}
+						{#each labels as label (label.name)}
+							<line
+								x1={label.from[0]}
+								y1={label.from[1]}
+								x2={label.to[0]}
+								y2={label.to[1]}
+								stroke="rgb(255 255 255)"
+								stroke-width={labelPx / 10}
+							/>
 							<text
-								x={tile.center[0]}
-								y={i % 2 === 0 ? Math.min(...ys) - labelPx / 2 : Math.max(...ys) + labelPx * 1.1}
-								text-anchor="middle"
+								x={label.at[0]}
+								y={label.at[1]}
+								text-anchor={label.anchor}
 								font-size={labelPx}
 								fill="rgb(255 255 255)"
 								stroke="rgb(0 0 0)"
 								stroke-width={labelPx / 8}
-								paint-order="stroke">{SHORT[tile.name] ?? tile.name}</text
+								paint-order="stroke">{label.text}</text
 							>
 						{/each}
 					</svg>
