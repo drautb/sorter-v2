@@ -154,6 +154,7 @@ from server.routers.status_ping import router as status_ping_router
 from server.routers.sharing import router as sharing_router
 from server.routers.leds import router as leds_router
 from server.routers.zones import router as zones_router
+from server.routers.colour_strip import router as colour_strip_router
 
 app.include_router(hardware_router)
 app.include_router(steppers_router)
@@ -192,6 +193,7 @@ app.include_router(firmware_router)
 app.include_router(versions_router)
 app.include_router(status_ping_router)
 app.include_router(zones_router)
+app.include_router(colour_strip_router)
 app.include_router(leds_router)
 
 # ---------------------------------------------------------------------------

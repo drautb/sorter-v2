@@ -1,6 +1,7 @@
 <script lang="ts">
 	import PageHeader from '$lib/components/ui/PageHeader.svelte';
 	import C4SectorOccupancyPanel from '$lib/components/settings/C4SectorOccupancyPanel.svelte';
+	import ColourStripPanel from '$lib/components/settings/ColourStripPanel.svelte';
 	import StepperPanel from '$lib/components/settings/StepperPanel.svelte';
 	import ChannelSection from '$lib/components/settings/ChannelSection.svelte';
 	import type { PageData } from './$types';
@@ -29,6 +30,7 @@
 	{/key}
 	{#if data.station.slug === 'classification-channel'}
 		<C4SectorOccupancyPanel />
+		<ColourStripPanel />
 	{/if}
 {:else if data.station.stepperKeys.length > 0}
 	<!-- A station without cameras (C-channel 1): its steppers on their own. -->

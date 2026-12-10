@@ -1,0 +1,350 @@
+<!--
+	The colour strip on the classification channel: the eight tiles the machine
+	found on C4's wall, drawn over the live picture, how each one reads now
+	against the reading taken when it was found, and the checks that say whether
+	the strip can be trusted. The tiles are found by the machine, not placed:
+	what a person can change is the search's settings, and then search again.
+	Backend: server/routers/colour_strip.py.
+-->
+<script lang="ts">
+	import AlertTriangle from '@lucide/svelte/icons/triangle-alert';
+	import CheckCircle2 from '@lucide/svelte/icons/circle-check';
+	import ScanSearch from '@lucide/svelte/icons/scan-search';
+	import { onMount } from 'svelte';
+	import { getBackendHttpBase } from '$lib/backend';
+	import CameraPicture from '$lib/components/CameraPicture.svelte';
+	import Alert from '$lib/components/ui/Alert.svelte';
+	import Badge from '$lib/components/ui/Badge.svelte';
+	import Button from '$lib/components/ui/Button.svelte';
+	import ColorChip from '$lib/components/ui/ColorChip.svelte';
+	import Disclosure from '$lib/components/ui/Disclosure.svelte';
+	import Input from '$lib/components/ui/Input.svelte';
+	import Panel from '$lib/components/ui/Panel.svelte';
+	import SettingRow from '$lib/components/ui/SettingRow.svelte';
+	import Spinner from '$lib/components/ui/Spinner.svelte';
+	import {
+		detectStrip,
+		loadLive,
+		loadStrip,
+		pointsAttr,
+		readingHex,
+		saveStripSettings,
+		type StripCheck,
+		type StripLive,
+		type StripSettings,
+		type StripState
+	} from '$lib/colour-strip/api';
+	import { roleView } from '$lib/video';
+
+	const LIVE_MS = 2000;
+
+	const SETTINGS: { key: keyof StripSettings; label: string; unit?: string; info: string }[] = [
+		{
+			key: 'min_chroma',
+			label: 'Colour threshold',
+			info: 'How colourful a patch must be to count as the Red, Yellow, Green or Blue tile. Lower it if a coloured tile is not found.'
+		},
+		{
+			key: 'tile_min_pct',
+			label: 'Smallest tile',
+			unit: '% of width',
+			info: "A tile's size is the square root of its area, as a share of the picture's width."
+		},
+		{ key: 'tile_max_pct', label: 'Largest tile', unit: '% of width', info: 'The other end of the tile size range.' },
+		{
+			key: 'read_pct',
+			label: 'Area read',
+			unit: '%',
+			info: "How much of each tile's face is read, from its middle, so no edge or gap gets in."
+		},
+		{
+			key: 'max_unevenness',
+			label: 'Most unevenness',
+			info: 'The spread of lightness inside a tile past which it is called uneven: glare, a shadow or an edge.'
+		},
+		{
+			key: 'blocked_delta_e',
+			label: 'Blocked at',
+			unit: 'ΔE',
+			info: "How far a tile's colour may move from the reading taken when the strip was found before it is called blocked."
+		},
+		{ key: 'frames', label: 'Frames combined', info: 'How many recent frames a search combines, so a moving piece averages out.' }
+	];
+
+	// On the picture, where eight names side by side would run together.
+	const SHORT: Record<string, string> = { 'Light Bluish Gray': 'LBG', 'Dark Bluish Gray': 'DBG' };
+
+	const FLAG_TEXT: Record<string, string> = {
+		missing: 'No pixels',
+		saturated: 'Saturated',
+		uneven: 'Uneven',
+		blocked: 'Blocked'
+	};
+
+	let strip = $state<StripState | null>(null);
+	let live = $state<StripLive | null>(null);
+	let draft = $state<StripSettings | null>(null);
+	let detecting = $state(false);
+	let saving = $state(false);
+	let error = $state('');
+	let problems = $state<string[]>([]);
+	let lastSearch = $state<{ ok: boolean; seconds: number } | null>(null);
+
+	const detection = $derived(strip?.detection ?? null);
+	const liveTiles = $derived(live && live.detection && !live.frame_mismatch ? live.tiles : null);
+	const liveChecks = $derived<StripCheck[]>(
+		live && live.detection && !live.frame_mismatch ? live.checks : (detection?.checks ?? [])
+	);
+	const mismatch = $derived(live && live.detection && live.frame_mismatch ? live.message : '');
+	const settingsChanged = $derived(
+		!!draft && !!strip && SETTINGS.some(({ key }) => Number(draft![key]) !== strip!.settings[key])
+	);
+	const labelPx = $derived(detection ? Math.max(12, detection.frame[0] / 110) : 12);
+
+	function flagsOf(name: string): string[] {
+		return liveTiles?.find((t) => t.name === name)?.flags ?? detection?.tile_flags[name] ?? [];
+	}
+
+	function foundAt(ts: number): string {
+		return new Date(ts * 1000).toLocaleString();
+	}
+
+	async function refresh(): Promise<void> {
+		try {
+			strip = await loadStrip();
+			draft = { ...strip.settings };
+		} catch (err) {
+			error = err instanceof Error ? err.message : String(err);
+		}
+	}
+
+	async function refreshLive(): Promise<void> {
+		if (!strip?.detection) return;
+		try {
+			live = await loadLive();
+		} catch {
+			// The camera may be away for a moment; the next poll tries again.
+		}
+	}
+
+	async function detect(): Promise<void> {
+		detecting = true;
+		error = '';
+		try {
+			const result = await detectStrip();
+			problems = result.problems;
+			lastSearch = { ok: result.ok, seconds: result.seconds };
+			if (strip) strip = { ...strip, detection: result.detection };
+			await refreshLive();
+		} catch (err) {
+			error = err instanceof Error ? err.message : String(err);
+		} finally {
+			detecting = false;
+		}
+	}
+
+	async function saveAndDetect(): Promise<void> {
+		if (!draft) return;
+		saving = true;
+		error = '';
+		try {
+			const values = Object.fromEntries(SETTINGS.map(({ key }) => [key, Number(draft![key])]));
+			const saved = await saveStripSettings(values);
+			if (strip) strip = { ...strip, settings: saved.settings };
+			draft = { ...saved.settings };
+		} catch (err) {
+			error = err instanceof Error ? err.message : String(err);
+			return;
+		} finally {
+			saving = false;
+		}
+		await detect();
+	}
+
+	onMount(() => {
+		void refresh().then(refreshLive);
+		const timer = setInterval(() => void refreshLive(), LIVE_MS);
+		return () => clearInterval(timer);
+	});
+</script>
+
+<Panel
+	title="Colour strip"
+	description="The eight reference tiles on the wall, found by the machine, and how they read now."
+	flush
+>
+	{#snippet actions()}
+		<Button size="sm" icon={ScanSearch} loading={detecting} onclick={() => detect()}>
+			{detection ? 'Detect again' : 'Detect'}
+		</Button>
+	{/snippet}
+
+	<div class="flex flex-col gap-4 px-(--pad-panel) pb-(--pad-panel)">
+		{#if error}<Alert tone="danger">{error}</Alert>{/if}
+		{#if problems.length > 0}
+			<Alert tone="warning">
+				{problems.join(' ')}
+				{#if detection}The strip found before is kept.{/if}
+			</Alert>
+		{/if}
+		{#if mismatch}<Alert tone="warning">{mismatch}</Alert>{/if}
+
+		<!-- The picture, on the media plane: dark in both modes. -->
+		<section class="dark relative overflow-hidden rounded-panel bg-media text-ink" aria-label="Colour strip">
+			<div class="relative aspect-video">
+				<CameraPicture
+					view={roleView('classification_channel')}
+					baseUrl={getBackendHttpBase()}
+					alt="Classification channel"
+					class="absolute inset-0 h-full w-full"
+				/>
+				{#if detection}
+					<!-- Drawn over the photo: categorical colours, like perception's boxes. -->
+					<svg
+						class="pointer-events-none absolute inset-0 h-full w-full"
+						viewBox="0 0 {detection.frame[0]} {detection.frame[1]}"
+						preserveAspectRatio="xMidYMid meet"
+						aria-hidden="true"
+					>
+						{#each detection.tiles as tile, i (tile.name)}
+							{@const flagged = flagsOf(tile.name).length > 0}
+							{@const ys = tile.box.map((p) => p[1])}
+							<polygon
+								points={pointsAttr(tile.box)}
+								fill="none"
+								stroke={flagged ? 'rgb(255 213 0)' : 'rgb(0 255 0)'}
+								stroke-width={labelPx / 5}
+							/>
+							<polygon
+								points={pointsAttr(tile.read)}
+								fill="none"
+								stroke="rgb(255 255 255)"
+								stroke-dasharray="{labelPx / 3} {labelPx / 3}"
+								stroke-width={labelPx / 8}
+							/>
+							<text
+								x={tile.center[0]}
+								y={i % 2 === 0 ? Math.min(...ys) - labelPx / 2 : Math.max(...ys) + labelPx * 1.1}
+								text-anchor="middle"
+								font-size={labelPx}
+								fill="rgb(255 255 255)"
+								stroke="rgb(0 0 0)"
+								stroke-width={labelPx / 8}
+								paint-order="stroke">{SHORT[tile.name] ?? tile.name}</text
+							>
+						{/each}
+					</svg>
+				{/if}
+			</div>
+		</section>
+
+		{#if !strip}
+			<div class="flex items-center gap-2 text-sm text-ink-muted"><Spinner size={16} /> Loading the colour strip</div>
+		{:else if !detection}
+			<p class="text-sm text-ink-muted">
+				{detecting ? 'Looking for the strip.' : 'The strip has not been found yet. Detect it with pieces off the strip and the lamp on.'}
+			</p>
+		{:else}
+			<div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-ink-muted">
+				<span>Found {foundAt(detection.found_at)}</span>
+				<span class="num">{detection.frames_used} frames</span>
+				<span class="num">{detection.frame[0]} x {detection.frame[1]}</span>
+				{#if lastSearch}<span class="num">Last search {lastSearch.seconds.toFixed(2)} s</span>{/if}
+			</div>
+
+			<ul class="flex flex-col gap-1">
+				{#each liveChecks as check (check.key)}
+					<li class="flex items-start gap-2 text-sm text-ink">
+						{#if check.ok}
+							<CheckCircle2 size={16} class="mt-0.5 shrink-0 text-success-ink" />
+						{:else}
+							<AlertTriangle size={16} class="mt-0.5 shrink-0 text-warning-ink" />
+						{/if}
+						{check.message}
+					</li>
+				{/each}
+			</ul>
+		{/if}
+	</div>
+
+	{#if detection}
+		<div class="overflow-x-auto border-t border-line">
+			<table class="w-full text-sm">
+				<thead class="text-left text-ink-muted">
+					<tr>
+						<th class="px-(--pad-panel) py-2 font-medium">Tile</th>
+						<th class="px-2 py-2 font-medium">Reference</th>
+						<th class="px-2 py-2 font-medium">Now</th>
+						<th class="px-2 py-2 text-right font-medium">L</th>
+						<th class="px-2 py-2 text-right font-medium">Spread</th>
+						<th class="px-(--pad-panel) py-2 font-medium">Flags</th>
+					</tr>
+				</thead>
+				<tbody class="divide-y divide-line">
+					{#each detection.tiles as tile, i (tile.name)}
+						{@const ref = detection.reference[i]}
+						{@const now = liveTiles?.[i]?.reading ?? null}
+						<tr>
+							<td class="px-(--pad-panel) py-2 text-ink">{tile.name}</td>
+							<td class="px-2 py-2"><ColorChip name={readingHex(ref)} rgb={readingHex(ref)} class="num" /></td>
+							<td class="px-2 py-2">
+								{#if now}<ColorChip name={readingHex(now)} rgb={readingHex(now)} class="num" />{:else}<span class="text-ink-muted">–</span>{/if}
+							</td>
+							<td class="num px-2 py-2 text-right">{(now ?? ref).lab[0].toFixed(1)}</td>
+							<td class="num px-2 py-2 text-right">{(now ?? ref).l_std.toFixed(1)}</td>
+							<td class="px-(--pad-panel) py-2">
+								<span class="flex flex-wrap gap-1">
+									{#each flagsOf(tile.name) as flag (flag)}
+										<Badge tone={flag === 'missing' ? 'danger' : 'warning'}>{FLAG_TEXT[flag] ?? flag}</Badge>
+									{/each}
+								</span>
+							</td>
+						</tr>
+					{/each}
+				</tbody>
+			</table>
+		</div>
+	{/if}
+
+	{#if strip && draft}
+		<div class="border-t border-line">
+			<Disclosure title="Detection settings" help="Most machines never need these.">
+				<div class="divide-y divide-line">
+					{#each SETTINGS as setting (setting.key)}
+						{@const spec = strip.setting_specs[setting.key]}
+						<SettingRow
+							label={setting.label}
+							info={setting.info}
+							for="strip-{setting.key}"
+							changed={Number(draft[setting.key]) !== spec.default}
+							defaultText={`Reset to ${spec.default}`}
+							onreset={() => (draft![setting.key] = spec.default)}
+						>
+							<Input
+								id="strip-{setting.key}"
+								type="number"
+								size="sm"
+								min={spec.low}
+								max={spec.high}
+								step={spec.integer ? 1 : 0.1}
+								unit={setting.unit}
+								bind:value={draft[setting.key]}
+								class="w-36"
+							/>
+						</SettingRow>
+					{/each}
+				</div>
+				<div class="flex justify-end gap-2 px-(--pad-panel) pt-2">
+					<Button
+						variant="ghost"
+						disabled={!settingsChanged || saving}
+						onclick={() => (draft = strip ? { ...strip.settings } : draft)}>Discard</Button
+					>
+					<Button variant="primary" loading={saving || detecting} disabled={!settingsChanged} onclick={() => saveAndDetect()}>
+						Save and detect
+					</Button>
+				</div>
+			</Disclosure>
+		</div>
+	{/if}
+</Panel>
