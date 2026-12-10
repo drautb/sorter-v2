@@ -4,11 +4,15 @@
 	against the reading taken when it was found, and the checks that say whether
 	the strip can be trusted. The tiles are found by the machine, not placed:
 	what a person can change is the search's settings, and then search again.
+	Below, the shadow recording: the strip and the piece read beside every C4
+	photo, its switch, its exports, and the machine's own searches.
 	Backend: server/routers/colour_strip.py.
 -->
 <script lang="ts">
 	import AlertTriangle from '@lucide/svelte/icons/triangle-alert';
 	import CheckCircle2 from '@lucide/svelte/icons/circle-check';
+	import Download from '@lucide/svelte/icons/download';
+	import XCircle from '@lucide/svelte/icons/circle-x';
 	import ScanSearch from '@lucide/svelte/icons/scan-search';
 	import { onMount } from 'svelte';
 	import { getBackendHttpBase } from '$lib/backend';
@@ -22,22 +26,28 @@
 	import Panel from '$lib/components/ui/Panel.svelte';
 	import SettingRow from '$lib/components/ui/SettingRow.svelte';
 	import Spinner from '$lib/components/ui/Spinner.svelte';
+	import Switch from '$lib/components/ui/Switch.svelte';
 	import {
 		detectStrip,
+		exportUrl,
 		loadLive,
+		loadRecording,
 		loadStrip,
 		pointsAttr,
 		readingHex,
 		saveStripSettings,
+		setRecording,
 		stripLabels,
 		type StripCheck,
 		type StripLive,
+		type StripRecording,
 		type StripSettings,
 		type StripState
 	} from '$lib/colour-strip/api';
 	import { roleView } from '$lib/video';
 
 	const LIVE_MS = 2000;
+	const RECORDING_MS = 10000;
 
 	const SETTINGS: { key: keyof StripSettings; label: string; unit?: string; info: string }[] = [
 		{
@@ -87,6 +97,8 @@
 	let error = $state('');
 	let problems = $state<string[]>([]);
 	let lastSearch = $state<{ ok: boolean; seconds: number } | null>(null);
+	let recording = $state<StripRecording | null>(null);
+	let switching = $state(false);
 
 	const detection = $derived(strip?.detection ?? null);
 	const liveTiles = $derived(live && live.detection && !live.frame_mismatch ? live.tiles : null);
@@ -127,10 +139,31 @@
 		return new Date(ts * 1000).toLocaleString();
 	}
 
+	async function refreshRecording(): Promise<void> {
+		try {
+			recording = await loadRecording();
+		} catch {
+			// Shown again on the next poll.
+		}
+	}
+
+	async function switchRecording(on: boolean): Promise<void> {
+		switching = true;
+		error = '';
+		try {
+			recording = await setRecording(on);
+		} catch (err) {
+			error = err instanceof Error ? err.message : String(err);
+		} finally {
+			switching = false;
+		}
+	}
+
 	async function refresh(): Promise<void> {
 		try {
 			strip = await loadStrip();
 			draft = { ...strip.settings };
+			recording = strip.recording;
 		} catch (err) {
 			error = err instanceof Error ? err.message : String(err);
 		}
@@ -153,6 +186,7 @@
 			problems = result.problems;
 			lastSearch = { ok: result.ok, seconds: result.seconds };
 			if (strip) strip = { ...strip, detection: result.detection };
+			recording = result.recording;
 			await refreshLive();
 		} catch (err) {
 			error = err instanceof Error ? err.message : String(err);
@@ -182,7 +216,11 @@
 	onMount(() => {
 		void refresh().then(refreshLive);
 		const timer = setInterval(() => void refreshLive(), LIVE_MS);
-		return () => clearInterval(timer);
+		const slow = setInterval(() => void refreshRecording(), RECORDING_MS);
+		return () => {
+			clearInterval(timer);
+			clearInterval(slow);
+		};
 	});
 </script>
 
@@ -206,6 +244,13 @@
 			</Alert>
 		{/if}
 		{#if mismatch}<Alert tone="warning">{mismatch}</Alert>{/if}
+		{#if recording?.warning}
+			<Alert tone="warning">
+				The machine has looked for the strip {recording.warning.failures} times in a row without finding it.
+				{recording.warning.problem ?? ''}
+				It tries again after {new Date(recording.warning.next_try_at * 1000).toLocaleTimeString()}.
+			</Alert>
+		{/if}
 
 		<!-- The picture, on the media plane: dark in both modes. -->
 		<section class="dark relative overflow-hidden rounded-panel bg-media text-ink" aria-label="Colour strip">
@@ -347,6 +392,67 @@
 					{/each}
 				</tbody>
 			</table>
+		</div>
+	{/if}
+
+	{#if recording}
+		<div class="divide-y divide-line border-t border-line">
+			<SettingRow
+				label="Record readings"
+				info="Beside every photo C4 takes, how the strip's tiles and the piece read in that same frame, kept on this machine to compare with the colour it chose. Nothing is sent anywhere."
+				help={recording.enabled && !detection ? 'Starts once the strip is found.' : undefined}
+			>
+				<Switch
+					label="Record readings"
+					checked={recording.enabled}
+					disabled={switching}
+					onchange={(on) => void switchRecording(on)}
+				/>
+			</SettingRow>
+			<div class="flex flex-wrap items-center gap-x-4 gap-y-2 px-(--pad-panel) py-3 text-sm">
+				<span class="text-ink">
+					<span class="num">{recording.readings ?? '–'}</span> readings kept
+				</span>
+				{#if recording.dropped > 0}
+					<span class="text-ink-muted"><span class="num">{recording.dropped}</span> skipped while busy</span>
+				{/if}
+				{#if recording.errors > 0}
+					<span class="text-warning-ink" title={recording.last_error ?? ''}>
+						<span class="num">{recording.errors}</span> failed
+					</span>
+				{/if}
+				<span class="ml-auto flex gap-2">
+					<Button size="sm" icon={Download} href={exportUrl('csv')} download>CSV</Button>
+					<Button size="sm" icon={Download} href={exportUrl('jsonl')} download>JSON lines</Button>
+				</span>
+			</div>
+			<Disclosure
+				title="Searches"
+				help="The latest searches, by hand or by the machine when the tiles stop reading as they did."
+			>
+				{#if recording.searches.length === 0}
+					<p class="px-(--pad-panel) text-sm text-ink-muted">None yet.</p>
+				{:else}
+					<ul class="flex flex-col gap-2 px-(--pad-panel)">
+						{#each recording.searches as search (search.at)}
+							<li class="flex items-start gap-2 text-sm">
+								{#if search.ok}
+									<CheckCircle2 size={16} class="mt-0.5 shrink-0 text-success-ink" />
+								{:else}
+									<XCircle size={16} class="mt-0.5 shrink-0 text-danger-ink" />
+								{/if}
+								<span class="flex flex-col">
+									<span class="text-ink">
+										<span class="num">{foundAt(search.at)}</span>,
+										{search.trigger === 'manual' ? 'by hand' : search.trigger}
+									</span>
+									{#if !search.ok && search.problem}<span class="text-ink-muted">{search.problem}</span>{/if}
+								</span>
+							</li>
+						{/each}
+					</ul>
+				{/if}
+			</Disclosure>
 		</div>
 	{/if}
 

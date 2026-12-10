@@ -10,6 +10,7 @@ from typing import Any, Iterator, Optional
 
 import db
 import piece_image_store
+from colour_strip import readings as colour_strip_readings
 import piece_predictions
 import sync_seq
 
@@ -154,6 +155,7 @@ def _createTables(conn: sqlite3.Connection) -> None:
     # the piece's predictions, so theirs are too.
     piece_image_store.createTables(conn)
     piece_predictions._createTables(conn)
+    colour_strip_readings.createTables(conn)
     if sync_seq.addColumn(conn, "piece_records"):
         # Verdicts used to travel on their own stream (a correction journal);
         # a record carries its verdict now. Send every corrected record again

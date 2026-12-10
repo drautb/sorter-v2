@@ -4,6 +4,7 @@ from enum import Enum
 from typing import Optional
 
 import incidents
+from colour_strip import recorder as colour_strip_recorder
 
 from defs.known_object import (
     ClassificationStatus,
@@ -1725,6 +1726,13 @@ class TwoPieceClassificationChannel(Rev01BaseState):
                         created_at=frame_ts,
                         sharpness=sharp,
                     )
+                )
+                colour_strip_recorder.capture(
+                    piece_uuid=obj.uuid,
+                    seq=len(obj.recognition_image_set) - 1,
+                    frame=perc_frame.bgr,
+                    crop=crop,
+                    frame_ts=frame_ts,
                 )
             worker.emitKnownObject()
 

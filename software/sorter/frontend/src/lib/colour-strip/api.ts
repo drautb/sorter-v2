@@ -48,11 +48,31 @@ export type StripDetection = {
 	tile_flags: Record<string, string[]>;
 };
 
+// One search for the strip: who started it ("manual", or what the machine
+// saw that made it look again), and why it failed.
+export type StripSearch = { at: number; trigger: string; ok: boolean; problem: string | null };
+
+// Shadow recording: the strip and the piece read beside every C4 photo.
+export type StripRecording = {
+	enabled: boolean;
+	recording: boolean;
+	readings: number | null;
+	recorded: number;
+	dropped: number;
+	errors: number;
+	last_error: string | null;
+	failures: number;
+	next_try_at: number | null;
+	warning: { failures: number; problem: string | null; next_try_at: number } | null;
+	searches: StripSearch[];
+};
+
 export type StripState = {
 	tiles: { name: string; bricklink_id: number; chromatic: boolean }[];
 	settings: StripSettings;
 	setting_specs: Record<keyof StripSettings, SettingSpec>;
 	detection: StripDetection | null;
+	recording: StripRecording;
 };
 
 export type DetectResult = {
@@ -61,6 +81,7 @@ export type DetectResult = {
 	candidates: Record<string, number>;
 	seconds: number;
 	detection: StripDetection | null;
+	recording: StripRecording;
 };
 
 export type LiveTile = { name: string; reading: StripReading | null; flags: string[] };
@@ -92,6 +113,17 @@ export const saveStripSettings = (settings: Partial<StripSettings>) =>
 		headers: { 'Content-Type': 'application/json' },
 		body: JSON.stringify(settings)
 	});
+
+export const loadRecording = () => request<StripRecording>('/api/colour-strip/recording');
+
+export const setRecording = (enabled: boolean) =>
+	request<StripRecording>('/api/colour-strip/recording', {
+		method: 'PUT',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ enabled })
+	});
+
+export const exportUrl = (format: 'csv' | 'jsonl') => `${getBackendHttpBase()}/api/colour-strip/readings.${format}`;
 
 // A reading's colour as six hex digits, for a ColorChip.
 export function readingHex(reading: StripReading | null | undefined): string | null {

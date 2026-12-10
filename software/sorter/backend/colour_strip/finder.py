@@ -273,7 +273,13 @@ def readQuad(frame: np.ndarray, quad: Sequence[Point], name: str) -> Reading | N
     crop = frame[y0:y1, x0:x1]
     mask = np.zeros(crop.shape[:2], np.uint8)
     cv2.fillConvexPoly(mask, np.round(pts - [x0, y0]).astype(np.int32), 1)
-    px = crop[mask.astype(bool)]
+    return readPixels(crop[mask.astype(bool)], name)
+
+
+def readPixels(px: np.ndarray, name: str) -> Reading | None:
+    """A reading of BGR pixels (n x 3): their median colour, its CIELAB, the
+    spread of their brightness, and the share piled at a channel's ceiling.
+    Tiles and pieces are read with this, so their readings compare."""
     if len(px) < 4:
         return None
     rgb = px[:, ::-1].astype(np.float64)

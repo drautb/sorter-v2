@@ -9,9 +9,11 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import StreamingResponse
 
-from colour_strip import store
-from colour_strip.finder import checks, find, readTiles, tileFlags
+from colour_strip import readings, recorder, store
+from colour_strip.frames import NoFrames, captureThread, recentFrames
+from colour_strip.finder import checks, readTiles, tileFlags
 from colour_strip.model import (
     TILES,
     Detection,
@@ -21,35 +23,22 @@ from colour_strip.model import (
     settingSpecsPayload,
     settingsToDict,
 )
-from server import shared_state
 
 router = APIRouter()
 
-CAMERA_ROLE = "carousel"  # the classification channel's camera (zones.model.CAMERA_ROLE[4])
-# Frames are taken this far apart from the camera's ring buffer, so the ones
-# combined are not near-copies and a moving piece averages out.
-FRAME_STRIDE = 10
+
+def _recentFrames(count: int) -> list:
+    try:
+        return recentFrames(count)
+    except NoFrames as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
 
 
 def _captureThread():
-    service = shared_state.camera_service
-    if service is None:
-        raise HTTPException(status_code=503, detail="The cameras are not running.")
-    thread = service.get_capture_thread_for_role(CAMERA_ROLE)
-    if thread is None:
-        raise HTTPException(status_code=404, detail="No camera is set for the classification channel.")
-    return thread
-
-
-def _recentFrames(count: int) -> list:
-    thread = _captureThread()
-    ring = [f.raw for f in thread.drain_ring_buffer(count * FRAME_STRIDE) if getattr(f, "raw", None) is not None]
-    frames = ring[::-1][::FRAME_STRIDE][:count][::-1]  # the newest, then every FRAME_STRIDE-th back; oldest first
-    if not frames and thread.latest_frame is not None and thread.latest_frame.raw is not None:
-        frames = [thread.latest_frame.raw]
-    if not frames:
-        raise HTTPException(status_code=503, detail="The classification camera has no picture yet.")
-    return frames
+    try:
+        return captureThread()
+    except NoFrames as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
 
 
 def _checksPayload(readings: list[Optional[Reading]], detection: Detection, use_reference: bool) -> list[Dict[str, Any]]:
@@ -78,6 +67,7 @@ def getColourStrip() -> Dict[str, Any]:
         "settings": settingsToDict(store.loadSettings()),
         "setting_specs": settingSpecsPayload(),
         "detection": _detectionPayload(store.loadDetection()),
+        "recording": recorder.get().status(),
     }
 
 
@@ -90,16 +80,15 @@ def putColourStripSettings(body: Dict[str, Any]) -> Dict[str, Any]:
 def detectColourStrip() -> Dict[str, Any]:
     """Search the newest frames for the strip. A success replaces the saved
     detection; a failure says why and leaves the saved one as it was."""
-    settings = store.loadSettings()
-    result = find(_recentFrames(settings.frames), settings)
-    if result.detection is not None:
-        store.saveDetection(result.detection)
+    _recentFrames(1)  # no camera or no picture: say so rather than log a search
+    result = recorder.get().search("manual")
     return {
         "ok": result.detection is not None,
         "problems": result.problems,
         "candidates": result.candidates,
         "seconds": round(result.seconds, 3),
         "detection": _detectionPayload(result.detection if result.detection is not None else store.loadDetection()),
+        "recording": recorder.get().status(),
     }
 
 
@@ -137,3 +126,35 @@ def liveColourStrip() -> Dict[str, Any]:
         "tiles": tiles,
         "checks": _checksPayload(readings, detection, use_reference=True),
     }
+
+
+@router.get("/api/colour-strip/recording")
+def getRecording() -> Dict[str, Any]:
+    return recorder.get().status()
+
+
+@router.put("/api/colour-strip/recording")
+def putRecording(body: Dict[str, Any]) -> Dict[str, Any]:
+    enabled = body.get("enabled")
+    if not isinstance(enabled, bool):
+        raise HTTPException(status_code=400, detail="Send {\"enabled\": true} or false.")
+    store.setRecording(enabled)
+    return recorder.get().status()
+
+
+@router.get("/api/colour-strip/readings.csv")
+def exportCsv() -> StreamingResponse:
+    return StreamingResponse(
+        readings.csvLines(readings.iterExport()),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="colour-strip-readings.csv"'},
+    )
+
+
+@router.get("/api/colour-strip/readings.jsonl")
+def exportJsonl() -> StreamingResponse:
+    return StreamingResponse(
+        (readings.jsonLine(item) for item in readings.iterExport()),
+        media_type="application/x-ndjson",
+        headers={"Content-Disposition": 'attachment; filename="colour-strip-readings.jsonl"'},
+    )
