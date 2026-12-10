@@ -33,13 +33,16 @@ PALETTE = [
 ]
 SOLID = correct.solidPalette(PALETTE)
 
-# A camera's look: warm, a little crosstalk between channels, a raised black.
-CAST = np.array([[0.95, 0.04, 0.02], [0.05, 0.80, 0.06], [0.00, 0.06, 0.62], [0.010, 0.012, 0.015]])
+# A camera's look: warm light (a gain per channel), its own tone curve (a
+# power per channel), a raised black.
+GAIN = np.array([0.95, 0.80, 0.62])
+POWER = np.array([0.85, 0.9, 0.8])
+BLACK = np.array([0.010, 0.012, 0.015])
 
 
 def seen(hex_: str) -> tuple[float, float, float]:
-    x = np.append(correct.toLinear(correct.hexRgb(hex_)), 1.0)
-    return tuple(float(v) for v in correct.toSrgb(x @ CAST))
+    linear = correct.toLinear(correct.hexRgb(hex_))
+    return tuple(float(v) for v in correct.toSrgb(BLACK + (1 - BLACK) * (GAIN * linear) ** POWER))
 
 
 def reading(name: str, rgb) -> Reading:
@@ -55,23 +58,36 @@ def test_the_correction_undoes_a_cast_and_finds_the_colour() -> None:
     targets = correct.tileTargets(SOLID)
     correction, why = correct.fit(tileReadings(), [[] for _ in TILES], targets)
     assert correction is not None, why
-    assert correction.error < 3.0
-    for hex_, expected in (("FE8A18", 4), ("E4CD9E", 2), ("582A12", 88), ("36AEBF", 156)):
+    assert correction.kind == "curve" and len(correction.tiles) == 4
+    # The greys land on their colours; the coloured tiles are its check.
+    for t in TILES[4:]:
+        got = correction.apply(seen(correct.TILE_RGB[t.bricklink_id]))
+        assert math.dist(srgbToLab(got), srgbToLab(correct.hexRgb(correct.TILE_RGB[t.bricklink_id]))) < 0.5
+    assert correction.error < 6.0
+    for hex_, expected in (("FE8A18", 4), ("E4CD9E", 2), ("582A12", 88), ("36AEBF", 156), ("BBE90B", 34)):
         made = correct.guess(seen(hex_), correction, SOLID)
         assert made.top[0]["id"] == expected, (hex_, made.top)
         truth = srgbToLab(correct.hexRgb(hex_))
-        assert math.dist(made.lab, truth) < 6.0
         # Far closer than the colour as the camera saw it.
         assert math.dist(made.lab, truth) < 0.5 * math.dist(srgbToLab(np.array(seen(hex_))), truth)
-    assert correction.kind == "mix"
 
 
-def test_with_few_coloured_tiles_the_correction_is_per_channel() -> None:
-    flags = [["blocked"]] * 2 + [[]] * 6
+def test_dark_pieces_stay_dark_and_neutral() -> None:
+    # What the 3 x 4 mix got wrong on a real machine: a black piece turned
+    # brown, a dark grey purple.
+    correction, _ = correct.fit(tileReadings(), [[] for _ in TILES], correct.tileTargets(SOLID))
+    for hex_, expected in (("212121", 11), ("6C6E68", 85), ("A0A5A9", 86)):
+        made = correct.guess(seen(hex_), correction, SOLID)
+        assert made.top[0]["id"] == expected
+        assert math.hypot(made.lab[1], made.lab[2]) < 5.0
+
+
+def test_without_white_the_curve_carries_on_past_the_lightest_grey() -> None:
+    flags = [[] for _ in TILES]
+    flags[4] = ["saturated"]
     correction, _ = correct.fit(tileReadings(), flags, correct.tileTargets(SOLID))
-    assert correction.kind == "gain" and len(correction.tiles) == 6
-    for hex_, expected in (("FE8A18", 4), ("E4CD9E", 2), ("582A12", 88), ("36AEBF", 156), ("BBE90B", 34)):
-        assert correct.guess(seen(hex_), correction, SOLID).top[0]["id"] == expected
+    assert "White" not in correction.tiles
+    assert correct.guess(seen("FFFFFF"), correction, SOLID).top[0]["id"] == 1
 
 
 def test_unusable_tiles_are_left_out_and_too_few_give_no_correction() -> None:
@@ -80,9 +96,13 @@ def test_unusable_tiles_are_left_out_and_too_few_give_no_correction() -> None:
     flags[4] = ["saturated"]
     tiles[0] = reading("Red", (40, 200, 40))  # a piece over Red...
     flags[0] = ["blocked"]  # ...flagged, so it cannot bend the fit
+    flags[6] = ["blocked"]
+    tiles[6] = reading("Dark Bluish Gray", (200, 40, 40))
     correction, _ = correct.fit(tiles, flags, correct.tileTargets(SOLID))
-    assert correction is not None and "White" not in correction.tiles and "Red" not in correction.tiles
-    assert correction.error < 3.0
+    assert correction is not None and correction.tiles == ("Light Bluish Gray", "Black")
+    # Red's reading is a piece, not Red: it is left out of the check too.
+    assert correction.error < 6.0
+    assert correct.guess(seen("6C6E68"), correction, SOLID).top[0]["id"] == 85
 
     none, why = correct.fit(tiles, [[]] * 4 + [["uneven"]] * 3 + [[]], correct.tileTargets(SOLID))
     assert none is None and "Only 1 grey" in why
@@ -119,7 +139,7 @@ def test_photos_get_a_guess_and_the_piece_one_over_them(machine) -> None:
     rows = list(readings.iterExport())
     assert len(rows) == 3
     for row in rows:
-        assert (row["fit_tiles"], row["fit_kind"]) == (8, "mix") and row["fit_error"] < 8
+        assert (row["fit_tiles"], row["fit_kind"]) == (4, "curve") and row["fit_error"] is not None
         assert row["guess_id"] == 5 and row["guess_note"] is None
         assert row["guess_top"][0]["name"] == "Red"
         assert (row["piece_guess_id"], row["piece_guess_photos"]) == (5, 3)
@@ -161,7 +181,7 @@ def test_the_csv_carries_the_guess(machine) -> None:
     machine.processPending()
     table = list(csv.reader(io.StringIO("".join(readings.csvLines(readings.iterExport())))))
     row = dict(zip(table[0], table[1]))
-    assert row["guess_name"] == "Red" and row["piece_guess_id"] == "5" and row["fit_tiles"] == "8"
+    assert row["guess_name"] == "Red" and row["piece_guess_id"] == "5" and row["fit_tiles"] == "4"
 
 
 def _twoRedPieces(machine) -> None:
@@ -212,10 +232,31 @@ def test_a_pieces_page_shows_what_the_strip_made_of_it(machine, monkeypatch) -> 
     strip = client.get("/api/pieces/p2").json()["colour_strip"]
     assert strip["guess"]["top"][0]["name"] == "Red" and strip["guess"]["photos"] == 1
     photo = strip["photos"][0]
-    assert photo["seq"] == 0 and photo["fit"]["kind"] == "mix" and photo["note"] is None
+    assert photo["seq"] == 0 and photo["fit"]["kind"] == "curve" and photo["note"] is None
     assert photo["seen"] is not None and photo["corrected"] is not None
     assert client.get("/api/pieces/p4").json()["colour_strip"] is None
 
     listed = client.get("/api/pieces", params={"strip": "disagrees"}).json()["items"]
     assert [p["uuid"] for p in listed] == ["p2"] and listed[0]["strip_guess_name"] == "Red"
     assert client.get("/api/pieces", params={"strip": "bogus"}).status_code == 400
+
+
+def test_stored_readings_are_guessed_again_once_per_method(machine, monkeypatch) -> None:
+    img = _withPiece()
+    for seq in range(2):
+        machine.capture(piece_uuid="p1", seq=seq, frame=img, crop=_photo(img), frame_ts=1.0)
+    machine.processPending()
+    assert machine.rescoreIfNeeded() == 0  # no palette yet: nothing to guess with, try again later
+    assert all(r["guess_id"] is None for r in readings.iterExport())
+
+    _savePalette()
+    monkeypatch.setattr(correct, "_palette", None)
+    assert machine.rescoreIfNeeded() == 2
+    rows = list(readings.iterExport())
+    assert all(r["guess_id"] == 5 and r["fit_kind"] == "curve" and r["guess_note"] is None for r in rows)
+    assert (rows[0]["piece_guess_id"], rows[0]["piece_guess_photos"]) == (5, 2)
+    assert store.scoredWith() == correct.METHOD
+    assert machine.rescoreIfNeeded() == 0  # done for this method
+
+    monkeypatch.setattr(correct, "METHOD", "next")
+    assert machine.rescoreIfNeeded() == 2

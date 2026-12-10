@@ -1,15 +1,21 @@
 """A piece's colour, corrected by the strip read in the same frame, and the
 BrickLink colours nearest it.
 
-The eight tiles are known colours. Where the camera saw them, against what
-they are, gives a correction for that frame's light and camera: a 3 x 4
-affine map in linear RGB (each output channel a mix of the three inputs plus
-an offset), fitted by least squares over the tiles that read cleanly. Tiles
-missing, saturated (their true value is past the ceiling), uneven or blocked
-are left out. Mixing channels needs colours to learn from: with fewer than
-three coloured tiles left the map is a gain and an offset per channel,
-fitted to what is left, which still takes out the light's colour and level.
-With fewer than two grey tiles there is no correction and no guess.
+The strip's grey tiles (White, the two bluish greys, Black) are known
+colours. Where the camera saw them, against what they are, gives a
+correction for that frame's light and camera: per channel, in linear light,
+a line from zero through each grey as seen to the grey as it is, carried on
+past the lightest at its last slope. It takes out the light's colour and the
+camera's tone, and never mixes channels. Greys missing, saturated (their
+true value is past the ceiling), uneven or blocked are left out; with fewer
+than two left there is no correction and no guess.
+
+A 3 x 4 mix of the channels fitted to all eight tiles was tried first. On a
+machine's real readings it turned black pieces brown and dark greys purple
+(the fit trades the dark tiles off against the bright ones), and agreed with
+the machine's colour less often than this curve (48% of pieces against 56%).
+The coloured tiles are now the correction's check: how far they land from
+their colours, corrected, is its error.
 
 The corrected colour is matched against the solid BrickLink colours with
 color_rank's distance, the one the machine ranks colours with elsewhere.
@@ -41,11 +47,9 @@ TILE_RGB = {
 }
 UNUSABLE = ("missing", "saturated", "uneven", "blocked")
 MIN_NEUTRALS = 2
-# Coloured tiles needed to fit the channels' mixing too.
-MIN_CHROMATIC_FOR_MIX = 3
-# How hard the full fit is pulled towards the plain map (inputs as they
-# are), against noise. Linear values are small: more than this bends dark tiles.
-RIDGE = 1e-4
+# Which way guesses are made. Readings guessed another way (or not at all)
+# are guessed again from their stored tiles when the recorder starts.
+METHOD = "grey-curve-1"
 # Fewer piece pixels than this and the piece's colour is not trusted.
 MIN_PIECE_PIXELS = 150
 TOP = 3
@@ -111,14 +115,27 @@ def tileTargets(colours: Sequence[dict[str, Any]]) -> list[np.ndarray]:
 
 @dataclass(frozen=True)
 class Correction:
-    matrix: np.ndarray  # 4 x 3: [r, g, b, 1] (linear) -> r, g, b (linear)
-    tiles: tuple[str, ...]  # the tiles it was fitted to
-    kind: str  # "mix" (3 x 4) or "gain" (a gain and an offset per channel)
-    error: float  # mean delta E of those tiles, corrected, from what they are
+    # Per channel, the curve's knots in linear light: seen -> true, from 0 up.
+    knots: tuple[tuple[np.ndarray, np.ndarray], ...]
+    tiles: tuple[str, ...]  # the greys it was fitted to
+    kind: str  # "curve"
+    # Mean delta E of the clean coloured tiles, corrected, from their colours
+    # (of the greys when no coloured tile read cleanly). None without either.
+    error: Optional[float]
+
+    def applyLinear(self, linear: np.ndarray) -> np.ndarray:
+        out = np.empty(3)
+        for ch, (xs, ys) in enumerate(self.knots):
+            v = float(linear[ch])
+            if v > xs[-1]:
+                slope = (ys[-1] - ys[-2]) / max(1e-9, xs[-1] - xs[-2])
+                out[ch] = ys[-1] + (v - xs[-1]) * slope
+            else:
+                out[ch] = float(np.interp(v, xs, ys))
+        return out
 
     def apply(self, rgb: Sequence[float]) -> np.ndarray:
-        x = np.append(toLinear(np.asarray(rgb, dtype=np.float64)), 1.0)
-        return toSrgb(x @ self.matrix)
+        return toSrgb(self.applyLinear(toLinear(np.asarray(rgb, dtype=np.float64))))
 
 
 def fit(
@@ -127,29 +144,31 @@ def fit(
     targets: Sequence[np.ndarray],
 ) -> tuple[Optional[Correction], Optional[str]]:
     """The correction from one frame's tiles, or None and why not."""
-    use = [
+    clean = [
         i for i, (r, f) in enumerate(zip(readings, flags))
         if r is not None and not any(flag in f for flag in UNUSABLE)
     ]
-    neutrals = [i for i in use if not TILES[i].chromatic]
-    if len(neutrals) < MIN_NEUTRALS:
-        return None, f"Only {len(neutrals)} grey tiles read cleanly; {MIN_NEUTRALS} are needed."
-    x = np.array([np.append(toLinear(np.array(readings[i].rgb)), 1.0) for i in use])
-    y = np.array([toLinear(targets[i]) for i in use])
-    if len(use) - len(neutrals) >= MIN_CHROMATIC_FOR_MIX:
-        kind = "mix"
-        plain = np.vstack([np.eye(3), np.zeros((1, 3))])
-        ridge = RIDGE * len(use) * np.eye(4)
-        matrix = np.linalg.solve(x.T @ x + ridge, x.T @ y + ridge @ plain)
-    else:
-        kind = "gain"
-        matrix = np.zeros((4, 3))
-        for ch in range(3):
-            (gain, offset), *_ = np.linalg.lstsq(x[:, [ch, 3]], y[:, ch], rcond=None)
-            matrix[ch, ch], matrix[3, ch] = gain, offset
-    corrected = toSrgb(x @ matrix)
-    error = float(np.mean([math.dist(srgbToLab(c), srgbToLab(targets[i])) for c, i in zip(corrected, use)]))
-    return Correction(matrix=matrix, tiles=tuple(TILES[i].name for i in use), kind=kind, error=error), None
+    greys = [i for i in clean if not TILES[i].chromatic]
+    if len(greys) < MIN_NEUTRALS:
+        return None, f"Only {len(greys)} grey tiles read cleanly; {MIN_NEUTRALS} are needed."
+    seen = np.array([toLinear(np.array(readings[i].rgb)) for i in greys])
+    true = np.array([toLinear(targets[i]) for i in greys])
+    knots = []
+    for ch in range(3):
+        order = np.argsort(seen[:, ch])
+        xs, ys = [0.0], [0.0]
+        for k in order:
+            # Equal readings (two greys clipped alike) would make the curve a cliff.
+            if seen[k, ch] > xs[-1] + 1e-6:
+                xs.append(float(seen[k, ch]))
+                ys.append(float(max(true[k, ch], ys[-1])))  # never darker for brighter
+        if len(xs) < 2:
+            return None, "The grey tiles read alike; the correction cannot be fitted."
+        knots.append((np.array(xs), np.array(ys)))
+    correction = Correction(knots=tuple(knots), tiles=tuple(TILES[i].name for i in greys), kind="curve", error=None)
+    check = [i for i in clean if TILES[i].chromatic] or greys
+    error = float(np.mean([math.dist(srgbToLab(correction.apply(readings[i].rgb)), srgbToLab(targets[i])) for i in check]))
+    return Correction(knots=correction.knots, tiles=correction.tiles, kind="curve", error=error), None
 
 
 # --- the guess -----------------------------------------------------------------

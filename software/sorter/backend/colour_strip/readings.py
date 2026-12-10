@@ -16,7 +16,7 @@ import io
 import json
 import sqlite3
 from dataclasses import dataclass
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 import db
 import numpy as np
@@ -58,10 +58,11 @@ def createTables(conn: sqlite3.Connection) -> None:
     )
     conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{TABLE}_uuid ON {TABLE}(piece_uuid)")
     db.add_columns(conn, TABLE, {
-        # The correction: how many tiles it was fitted to, and how far those
-        # tiles still were from their colours (mean delta E) once corrected.
+        # The correction: how many tiles it was fitted to, and how far the
+        # coloured tiles still were from their colours (mean delta E) once corrected.
         "fit_tiles": "INTEGER NOT NULL DEFAULT 0",
-        # "mix" (3 x 4) or "gain" (per channel, too few coloured tiles).
+        # "curve" (per channel, through the greys); readings recorded
+        # before it say "mix" (3 x 4) or "gain".
         "fit_kind": "TEXT",
         "fit_error": "REAL",
         "corrected_r": "REAL", "corrected_g": "REAL", "corrected_b": "REAL",
@@ -144,6 +145,75 @@ def insert(row: Row) -> None:
             values,
         )
         conn.commit()
+
+
+def rescore(score: Callable[[list, Optional[Reading]], tuple[Any, Any, Optional[str]]], colours: list[dict[str, Any]],
+            now: float, batch: int = 500) -> int:
+    """Guess every stored reading again from its stored tiles and piece, with
+    ``score`` (tiles as (reading, flags), the piece's reading) -> (correction,
+    guess, note), then each piece's guess over its photos. Returns the rows
+    guessed again."""
+    from .model import readingFromDict
+
+    done, after, pieces = 0, 0, set()
+    while True:
+        with _connection() as conn:
+            rows = conn.execute(
+                f"SELECT id, piece_uuid, tiles, piece_r, piece_g, piece_b, piece_l, piece_a, piece_lab_b, "
+                f"piece_spread, piece_saturated, piece_pixels FROM {TABLE} WHERE id > ? ORDER BY id LIMIT ?",
+                (after, batch),
+            ).fetchall()
+        if not rows:
+            break
+        updates = []
+        for r in rows:
+            tiles = [(readingFromDict(t.get("reading")), list(t.get("flags") or [])) for t in json.loads(r["tiles"])]
+            piece = None
+            if r["piece_r"] is not None:
+                piece = Reading(
+                    name="piece",
+                    rgb=(r["piece_r"], r["piece_g"], r["piece_b"]),
+                    lab=(r["piece_l"], r["piece_a"], r["piece_lab_b"]),
+                    spread=r["piece_spread"] or 0.0,
+                    saturated=r["piece_saturated"] or 0.0,
+                    pixels=int(r["piece_pixels"] or 0),
+                )
+            c, g, note = score(tiles, piece)
+            best = g.top[0] if g is not None and g.top else None
+            updates.append((
+                len(c.tiles) if c is not None else 0,
+                c.kind if c is not None else None,
+                _r(c.error) if c is not None and c.error is not None else None,
+                *(g.rgb if g is not None else (None, None, None)),
+                best["id"] if best else None, best["name"] if best else None, best["distance"] if best else None,
+                json.dumps(g.top, separators=(",", ":")) if g is not None else None,
+                note,
+                int(r["id"]),
+            ))
+            pieces.add(str(r["piece_uuid"]))
+        with _connection() as conn:
+            conn.executemany(
+                f"UPDATE {TABLE} SET fit_tiles = ?, fit_kind = ?, fit_error = ?, corrected_r = ?, corrected_g = ?, "
+                "corrected_b = ?, guess_id = ?, guess_name = ?, guess_distance = ?, guess_top = ?, guess_note = ? "
+                "WHERE id = ?",
+                updates,
+            )
+            conn.commit()
+        done += len(rows)
+        after = int(rows[-1]["id"])
+        if len(rows) < batch:
+            break
+    for uuid in pieces:
+        with _connection() as conn:
+            has = conn.execute(
+                f"SELECT 1 FROM {TABLE} WHERE piece_uuid = ? AND corrected_r IS NOT NULL LIMIT 1", (uuid,)
+            ).fetchone()
+            if has is None:
+                conn.execute(f"DELETE FROM {GUESSES} WHERE piece_uuid = ?", (uuid,))
+                conn.commit()
+        if has is not None:
+            updatePiece(uuid, colours, now)
+    return done
 
 
 def updatePiece(piece_uuid: str, colours: list[dict[str, Any]], now: float) -> None:

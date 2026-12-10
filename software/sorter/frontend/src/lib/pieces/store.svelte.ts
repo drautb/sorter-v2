@@ -74,7 +74,8 @@ export type PieceColourStrip = {
 		seen: [number, number, number] | null;
 		pixels: number;
 		share: number;
-		fit: { tiles: number; kind: 'mix' | 'gain' | null; error: number | null } | null;
+		fit: { tiles: number; // 'curve' through the greys; 'mix' or 'gain' on photos recorded before it.
+			kind: 'curve' | 'mix' | 'gain' | null; error: number | null } | null;
 		corrected: [number, number, number] | null;
 		top: StripColour[];
 		note: string | null;

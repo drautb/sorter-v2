@@ -144,8 +144,13 @@
 						<td class="num px-2 py-2 text-right">{near ? near.distance.toFixed(1) : ''}</td>
 						<td class="px-(--pad-panel) py-2 text-ink-muted">
 							{#if photo.fit}
-								<span class="num">{photo.fit.tiles}</span> tiles{photo.fit.kind === 'gain' ? ', per channel' : ''}{#if photo.fit.error != null},
-									<span class="num">{photo.fit.error.toFixed(1)}</span> off{/if}
+								{#if photo.fit.kind === 'curve'}
+									<span class="num">{photo.fit.tiles}</span> greys{#if photo.fit.error != null}, colours
+										<span class="num">{photo.fit.error.toFixed(1)}</span> off{/if}
+								{:else}
+									<span class="num">{photo.fit.tiles}</span> tiles{photo.fit.kind === 'gain' ? ', per channel' : ''}{#if photo.fit.error != null},
+										<span class="num">{photo.fit.error.toFixed(1)}</span> off{/if}
+								{/if}
 							{:else}
 								None
 							{/if}

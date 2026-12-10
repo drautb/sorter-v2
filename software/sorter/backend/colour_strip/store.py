@@ -103,6 +103,16 @@ def logSearch(trigger: str, ok: bool, problem: str | None) -> dict[str, Any]:
     return entry
 
 
+def scoredWith() -> str | None:
+    """The guessing method every stored reading was last guessed with."""
+    value = _load().get("scored_with")
+    return value if isinstance(value, str) else None
+
+
+def setScoredWith(method: str) -> None:
+    _save(lambda doc: doc.__setitem__("scored_with", method))
+
+
 def subscribe(listener: Callable[[], None]) -> Callable[[], None]:
     _listeners.append(listener)
 

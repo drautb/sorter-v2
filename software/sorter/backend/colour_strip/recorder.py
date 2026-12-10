@@ -103,6 +103,7 @@ class Recorder:
         self.last_error: Optional[str] = None
         self.last_mismatch: Optional[tuple[int, int]] = None
         self._colours: list[dict[str, Any]] = []
+        self.rescored = 0
 
     # ------------------------------------------------------------ the strip
 
@@ -158,6 +159,27 @@ class Recorder:
             if self._worker is None or not self._worker.is_alive():
                 self._worker = threading.Thread(target=self._loop, name="colour-strip-recorder", daemon=True)
                 self._worker.start()
+                threading.Thread(target=self.rescoreIfNeeded, name="colour-strip-rescore", daemon=True).start()
+
+    def rescoreIfNeeded(self) -> int:
+        """Guess the stored readings again when they were guessed another way
+        than correct.METHOD. Waits for a palette: without one nothing can be
+        guessed, and it tries again the next time the recorder starts."""
+        try:
+            if store.scoredWith() == correct.METHOD:
+                return 0
+            colours = correct.palette()
+            if not colours:
+                return 0
+            targets = correct.tileTargets(colours)
+            started = self._clock()
+            n = readings.rescore(lambda tiles, piece: self._score(tiles, piece, colours, targets), colours, started)
+            store.setScoredWith(correct.METHOD)
+            self.rescored = n
+            return n
+        except Exception as exc:
+            self._fail(exc)
+            return 0
 
     def _fail(self, exc: BaseException) -> None:
         self.errors += 1
@@ -221,15 +243,17 @@ class Recorder:
         self._colours = correct.palette()
         if not self._colours:
             return None, None, "No colour palette saved yet: it is saved the first time Hive answers."
-        correction, why = correct.fit(
-            [r for r, _f in tiles], [f for _r, f in tiles], correct.tileTargets(self._colours)
-        )
+        return self._score(tiles, piece, self._colours, correct.tileTargets(self._colours))
+
+    @staticmethod
+    def _score(tiles, piece, colours, targets):
+        correction, why = correct.fit([r for r, _f in tiles], [f for _r, f in tiles], targets)
         if correction is None:
             return None, None, why
         if piece is None or piece.pixels < correct.MIN_PIECE_PIXELS:
             n = piece.pixels if piece is not None else 0
             return correction, None, f"Only {n} piece pixels told from the background."
-        return correction, correct.guess(piece.rgb, correction, self._colours), None
+        return correction, correct.guess(piece.rgb, correction, colours), None
 
     def _watch(self, off: bool) -> None:
         now = self._clock()
@@ -303,6 +327,7 @@ class Recorder:
             "agreement": agreement,
             "palette": len(correct.palette()),
             "recorded": self.recorded,
+            "rescored": self.rescored,
             "dropped": self.dropped,
             "errors": self.errors,
             "last_error": self.last_error,
