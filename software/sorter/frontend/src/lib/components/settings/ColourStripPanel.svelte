@@ -99,6 +99,25 @@
 	);
 	const labelPx = $derived(detection ? Math.max(12, detection.frame[0] / 110) : 12);
 	const labels = $derived(detection ? stripLabels(detection, labelPx) : []);
+	const labelPad = $derived(labelPx * 0.3);
+	// Each name's drawn size, measured once it is on the page, for the box
+	// behind it.
+	const labelTexts: Record<string, SVGTextElement | undefined> = {};
+	let labelBoxes = $state<Record<string, { x: number; y: number; width: number; height: number }>>({});
+
+	$effect(() => {
+		void labels;
+		const frame = requestAnimationFrame(() => {
+			const measured: typeof labelBoxes = {};
+			for (const [name, el] of Object.entries(labelTexts)) {
+				if (!el) continue;
+				const b = el.getBBox();
+				measured[name] = { x: b.x, y: b.y, width: b.width, height: b.height };
+			}
+			labelBoxes = measured;
+		});
+		return () => cancelAnimationFrame(frame);
+	});
 
 	function flagsOf(name: string): string[] {
 		return liveTiles?.find((t) => t.name === name)?.flags ?? detection?.tile_flags[name] ?? [];
@@ -222,6 +241,16 @@
 							/>
 						{/each}
 						{#each labels as label (label.name)}
+							{@const box = labelBoxes[label.name]}
+							<!-- A dark line under the white one, so it shows on the light rotor too. -->
+							<line
+								x1={label.from[0]}
+								y1={label.from[1]}
+								x2={label.to[0]}
+								y2={label.to[1]}
+								stroke="rgb(0 0 0 / 0.6)"
+								stroke-width={labelPx / 4}
+							/>
 							<line
 								x1={label.from[0]}
 								y1={label.from[1]}
@@ -230,15 +259,22 @@
 								stroke="rgb(255 255 255)"
 								stroke-width={labelPx / 10}
 							/>
+							{#if box}
+								<rect
+									x={box.x - labelPad}
+									y={box.y - labelPad}
+									width={box.width + 2 * labelPad}
+									height={box.height + 2 * labelPad}
+									fill="rgb(0 0 0 / 0.7)"
+								/>
+							{/if}
 							<text
+								bind:this={labelTexts[label.name]}
 								x={label.at[0]}
 								y={label.at[1]}
 								text-anchor={label.anchor}
 								font-size={labelPx}
-								fill="rgb(255 255 255)"
-								stroke="rgb(0 0 0)"
-								stroke-width={labelPx / 8}
-								paint-order="stroke">{label.text}</text
+								fill="rgb(255 255 255)">{label.text}</text
 							>
 						{/each}
 					</svg>

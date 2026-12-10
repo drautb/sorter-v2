@@ -170,8 +170,8 @@ export function stripLabels(detection: StripDetection, px: number): StripLabel[]
 			: [place.get(i)!, line + offset + (side > 0 ? px * 0.8 : 0)];
 		const from: Point = vertical ? [edge, tile.center[1]] : [tile.center[0], edge];
 		const to: Point = vertical
-			? [line - (side > 0 ? px * 0.3 : -px * 0.3), place.get(i)!]
-			: [place.get(i)!, line + offset - (side > 0 ? px * 0.1 : -px * 0.2)];
+			? [line - (side > 0 ? px * 0.4 : -px * 0.4), place.get(i)!]
+			: [place.get(i)!, line + offset - (side > 0 ? px * 0.3 : -px * 0.4)];
 		return {
 			name: tile.name,
 			text: textOf(tile.name),
