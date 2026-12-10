@@ -72,9 +72,11 @@ SETTING_SPECS: dict[str, SettingSpec] = {
     "tile_max_pct": SettingSpec(6.0, 0.5, 20.0),
     # The share of each tile's face (along and across) that is read.
     "read_pct": SettingSpec(50.0, 15.0, 90.0),
-    # The spread of lightness (CIELAB L standard deviation) inside a tile's
-    # read area past which it is called uneven.
-    "max_unevenness": SettingSpec(5.0, 0.5, 30.0),
+    # The spread of brightness (standard deviation of sRGB luma, 0..255)
+    # inside a tile's read area past which it is called uneven. Brightness,
+    # not CIELAB L: L stretches the small differences near black, so Black
+    # would read uneven whenever the picture is a little brighter.
+    "max_unevenness": SettingSpec(12.0, 1.0, 60.0),
     # How far (delta E 1976) a tile's live reading may be from its reference
     # before it is called blocked: a piece over it, or the light changed a lot.
     "blocked_delta_e": SettingSpec(12.0, 1.0, 60.0),
@@ -144,13 +146,13 @@ class TileBox:
 @dataclass(frozen=True)
 class Reading:
     """One tile's pixels in one frame: median sRGB (0..255), its CIELAB, the
-    spread of lightness, and the share of pixels piled up at a channel's
-    ceiling (the camera saturating)."""
+    spread of brightness (standard deviation of sRGB luma, 0..255), and the
+    share of pixels piled up at a channel's ceiling (the camera saturating)."""
 
     name: str
     rgb: tuple[float, float, float]
     lab: tuple[float, float, float]
-    l_std: float
+    spread: float
     saturated: float
     pixels: int
 
@@ -194,7 +196,7 @@ def readingToDict(reading: Reading) -> dict[str, Any]:
         "name": reading.name,
         "rgb": [round(v, 2) for v in reading.rgb],
         "lab": [round(v, 2) for v in reading.lab],
-        "l_std": round(reading.l_std, 3),
+        "spread": round(reading.spread, 3),
         "saturated": round(reading.saturated, 4),
         "pixels": reading.pixels,
     }
@@ -210,7 +212,7 @@ def readingFromDict(raw: Any) -> Reading | None:
         name=raw["name"],
         rgb=rgb,
         lab=lab,
-        l_std=float(raw.get("l_std") or 0.0),
+        spread=float(raw.get("spread") or 0.0),
         saturated=float(raw.get("saturated") or 0.0),
         pixels=int(raw.get("pixels") or 0),
     )

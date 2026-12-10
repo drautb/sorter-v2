@@ -20,13 +20,12 @@ size in a known order, on the wall at the edge of the view.
    landed on the wall and the search fails rather than keep a wrong strip.
 
 Readings are always taken from full-resolution pixels: the median colour of
-each tile's read area, its CIELAB, the spread of its lightness, and the share
+each tile's read area, its CIELAB, the spread of its brightness, and the share
 of pixels piled at a channel's ceiling.
 """
 
 from __future__ import annotations
 
-import itertools
 import math
 import time
 from dataclasses import dataclass, field
@@ -48,7 +47,7 @@ from .model import (
 )
 
 SEARCH_LONG_SIDE = 960
-CANDIDATES_PER_COLOUR = 8
+CANDIDATES_PER_COLOUR = 16  # a wooden table or a red bin gives many red and yellow patches
 MIN_FILL = 0.45  # a candidate's share of its bounding box: a tile seen at an angle is still mostly solid
 MAX_ASPECT = 3.0
 MAX_PITCH_SPREAD = 0.25  # each step of the chain within this share of the mean step
@@ -57,10 +56,12 @@ MAX_SIZE_RATIO = 1.8
 MAX_TURN_DEG = 25.0  # between neighbouring steps of the coloured chain
 MAX_CARRIED_TURN_DEG = 12.0  # the turn carried on past Blue, per step
 NEUTRAL_ALONG = 0.30  # how far (in pitches) a neutral may settle from where its step landed, along the strip
-NEUTRAL_ACROSS = 0.15  # and across it
+NEUTRAL_ACROSS = 0.25  # and across it
+TURN_FADE = 0.5  # the share of the carried turn kept at each neutral step
 MIN_NEUTRAL_GAP_L = 4.0  # each neutral this much lighter (CIELAB L) than the next
 SATURATED_SHARE = 0.10  # a tile with this share piled at a ceiling is saturated
-SATURATION_FLOOR = 200  # a pile-up below this value is a flat colour, not the camera's ceiling
+SATURATION_FLOOR = 200
+LUMA = np.array([0.299, 0.587, 0.114])  # sRGB R, G, B to brightness, 0..255  # a pile-up below this value is a flat colour, not the camera's ceiling
 
 
 @dataclass(frozen=True)
@@ -166,10 +167,35 @@ def _rotate(v: np.ndarray, angle: float) -> np.ndarray:
     return np.array([c * v[0] - s * v[1], s * v[0] + c * v[1]])
 
 
+def _neighbours(a: Candidate, b: Candidate) -> bool:
+    """Whether two candidates could be neighbouring tiles: of a size, and one
+    step apart. Loose on purpose; the whole chain is judged after."""
+    sa, sb = math.sqrt(a.area), math.sqrt(b.area)
+    if max(sa, sb) / min(sa, sb) > MAX_SIZE_RATIO:
+        return False
+    step = math.dist(a.center, b.center) / ((sa + sb) / 2.0)
+    return PITCH_PER_SIZE[0] * (1 - MAX_PITCH_SPREAD) <= step <= PITCH_PER_SIZE[1] * (1 + MAX_PITCH_SPREAD)
+
+
+def _plausibleChains(lists: list[list[Candidate]]) -> Iterable[tuple[Candidate, ...]]:
+    """Every chain of one candidate per list in which each pair in turn could
+    be neighbours: far fewer than every combination."""
+
+    def extend(chain: tuple[Candidate, ...]) -> Iterable[tuple[Candidate, ...]]:
+        if len(chain) == len(lists):
+            yield chain
+            return
+        for c in lists[len(chain)]:
+            if not chain or _neighbours(chain[-1], c):
+                yield from extend(chain + (c,))
+
+    yield from extend(())
+
+
 def _bestChain(cands: dict[str, list[Candidate]]) -> tuple[list[Candidate], float] | None:
     lists = [cands[t.name] for t in CHROMATIC]
     best: tuple[float, list[Candidate]] | None = None
-    for combo in itertools.product(*lists):
+    for combo in _plausibleChains(lists):
         pts = np.array([c.center for c in combo])
         steps = np.diff(pts, axis=0)
         dists = np.hypot(steps[:, 0], steps[:, 1])
@@ -198,16 +224,16 @@ def _extent(pixels: np.ndarray, center: Point, direction: np.ndarray) -> tuple[f
     return (float(np.percentile(a, 95) - np.percentile(a, 5)), float(np.percentile(b, 95) - np.percentile(b, 5)))
 
 
-def _settle(l_channel: np.ndarray, guess: np.ndarray, direction: np.ndarray, pitch: float, half: float) -> tuple[np.ndarray, float]:
+def _settle(luma: np.ndarray, guess: np.ndarray, direction: np.ndarray, pitch: float, half: float) -> tuple[np.ndarray, float]:
     """Where a neutral tile is near ``guess`` (within NEUTRAL_ALONG pitches
     along the strip and NEUTRAL_ACROSS across it), and how even it is there
-    (CIELAB L standard deviation).
+    (standard deviation of sRGB luma, 0..255).
 
     Inside an even tile every position of a square of side 2 * half is as
     even as the next, so the tile is the middle of the positions about as even
     as the best one and about as light: the second rule keeps an even stretch
     of wall beside the tile from pulling it over."""
-    h, w = l_channel.shape
+    h, w = luma.shape
     perp = np.array([-direction[1], direction[0]])
     r = max(1, int(round(half)))
     scored: list[tuple[float, float, np.ndarray]] = []
@@ -217,12 +243,12 @@ def _settle(l_channel: np.ndarray, guess: np.ndarray, direction: np.ndarray, pit
             x, y = int(round(p[0])), int(round(p[1]))
             if x - r < 0 or y - r < 0 or x + r >= w or y + r >= h:
                 continue
-            patch = l_channel[y - r : y + r + 1, x - r : x + r + 1]
+            patch = luma[y - r : y + r + 1, x - r : x + r + 1]
             scored.append((float(patch.std()), float(patch.mean()), p))
     if not scored:
         return guess, math.inf
     best_std, best_mean, _ = min(scored, key=lambda s: s[0])
-    near = [p for std, mean, p in scored if std <= best_std * 1.3 + 0.3 and abs(mean - best_mean) <= 3.0]
+    near = [p for std, mean, p in scored if std <= best_std * 1.3 + 0.3 and abs(mean - best_mean) <= 8.0]
     return np.mean(near, axis=0), best_std
 
 
@@ -252,7 +278,7 @@ def readQuad(frame: np.ndarray, quad: Sequence[Point], name: str) -> Reading | N
         return None
     rgb = px[:, ::-1].astype(np.float64)
     median = np.median(rgb, axis=0)
-    lightness = srgbToLab(rgb)[:, 0]
+    luma = rgb @ LUMA
     piled = np.zeros(len(rgb), bool)
     for ch in range(3):
         top = rgb[:, ch].max()
@@ -265,7 +291,7 @@ def readQuad(frame: np.ndarray, quad: Sequence[Point], name: str) -> Reading | N
         name=name,
         rgb=(float(median[0]), float(median[1]), float(median[2])),
         lab=(float(lab[0]), float(lab[1]), float(lab[2])),
-        l_std=float(lightness.std()),
+        spread=float(luma.std()),
         saturated=float(piled.mean()),
         pixels=int(len(px)),
     )
@@ -282,7 +308,7 @@ def _medianReading(readings: list[Reading]) -> Reading:
         name=readings[0].name,
         rgb=(float(rgb[0]), float(rgb[1]), float(rgb[2])),
         lab=(float(lab[0]), float(lab[1]), float(lab[2])),
-        l_std=float(np.median([r.l_std for r in readings])),
+        spread=float(np.median([r.spread for r in readings])),
         saturated=float(np.median([r.saturated for r in readings])),
         pixels=int(np.median([r.pixels for r in readings])),
     )
@@ -336,25 +362,42 @@ def find(frames: Sequence[np.ndarray], settings: Settings) -> FindResult:
     centers = list(pts)
     directions = [steps[0] / np.hypot(*steps[0])] + [s / np.hypot(*s) for s in steps]
     direction = directions[-1]
-    l_small = lab[..., 0]
+    luma_small = picture[..., ::-1].astype(np.float64) @ LUMA
     half = 0.5 * min(along, across) * settings.read_pct / 100.0
+    steps_taken = 0
     for tile in NEUTRALS:
         direction = _rotate(direction, turn)
         guess = centers[-1] + direction * pitch
-        settled, unevenness = _settle(l_small, guess, direction, pitch, half)
+        settled, unevenness = _settle(luma_small, guess, direction, pitch, half)
         if unevenness > settings.max_unevenness:
             return failed(
-                f"No even patch where the {tile.name} tile should be (lightness spread {unevenness:.1f}, "
+                f"No even patch where the {tile.name} tile should be (brightness spread {unevenness:.1f}, "
                 f"most allowed {settings.max_unevenness:.1f}). Is it missing, in glare, or covered?"
             )
         step = settled - centers[-1]
-        if np.hypot(*step) > 0:
-            # Follow where the tile really was, but keep the carried direction's
-            # say, so one poor settle does not swing the rest.
-            direction = (direction + step / np.hypot(*step)) / 2.0
-            direction = direction / np.hypot(*direction)
+        length = float(np.hypot(*step))
+        if length > 0:
+            # Where the tile really was says where the strip goes next. The
+            # coloured four's turn is only an estimate (a patch can take in a
+            # tile's side and sit off its face), so it fades with each step
+            # instead of piling up, and the pitch learns from the real steps.
+            direction = step / length
+            turn *= TURN_FADE
+            steps_taken += 1
+            pitch += (length - pitch) / (steps_taken + 3)
         centers.append(settled)
         directions.append(direction)
+
+    # Red ends the strip, so its side face is in view too and its patch's
+    # middle sits off its face: it is placed as the neutrals are, one pitch
+    # back from Yellow, and settled there.
+    back = centers[1] - centers[2]
+    if np.hypot(*back) > 0:
+        back = back / np.hypot(*back)
+        settled, unevenness = _settle(luma_small, centers[1] + back * pitch, back, pitch, half)
+        if unevenness <= settings.max_unevenness:
+            centers[0] = settled
+            directions[0] = -back
 
     read_frac = settings.read_pct / 100.0
     tiles: list[TileBox] = []
@@ -377,6 +420,12 @@ def find(frames: Sequence[np.ndarray], settings: Settings) -> FindResult:
     neutral_l = [r.lab[0] for r in reference[len(CHROMATIC) :]]
     for upper, lower, a, b in zip(NEUTRALS, NEUTRALS[1:], neutral_l, neutral_l[1:]):
         if a - b < MIN_NEUTRAL_GAP_L:
+            clipped = [r.name for r in reference[len(CHROMATIC) :] if r.saturated >= SATURATED_SHARE]
+            if clipped:
+                return failed(
+                    f"{' and '.join(clipped)} {'is' if len(clipped) == 1 else 'are'} saturated, so the grey tiles "
+                    "cannot be told apart. Lower the camera's exposure or the lamp."
+                )
             return failed(
                 f"{upper.name} did not read lighter than {lower.name} "
                 f"(L {a:.0f} against {b:.0f}), so the grey tiles were not where the search stepped. "
@@ -412,7 +461,7 @@ def tileFlags(reading: Reading | None, settings: Settings, reference: Reading | 
     flags = []
     if reading.saturated >= SATURATED_SHARE:
         flags.append("saturated")
-    if reading.l_std > settings.max_unevenness:
+    if reading.spread > settings.max_unevenness:
         flags.append("uneven")
     if reference is not None and deltaE(reading.lab, reference.lab) > settings.blocked_delta_e:
         flags.append("blocked")

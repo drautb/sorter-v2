@@ -60,7 +60,7 @@
 		{
 			key: 'max_unevenness',
 			label: 'Most unevenness',
-			info: 'The spread of lightness inside a tile past which it is called uneven: glare, a shadow or an edge.'
+			info: 'The spread of brightness (0 to 255) inside a tile past which it is called uneven: glare, a shadow or an edge.'
 		},
 		{
 			key: 'blocked_delta_e',
@@ -291,7 +291,7 @@
 								{#if now}<ColorChip name={readingHex(now)} rgb={readingHex(now)} class="num" />{:else}<span class="text-ink-muted">–</span>{/if}
 							</td>
 							<td class="num px-2 py-2 text-right">{(now ?? ref).lab[0].toFixed(1)}</td>
-							<td class="num px-2 py-2 text-right">{(now ?? ref).l_std.toFixed(1)}</td>
+							<td class="num px-2 py-2 text-right">{(now ?? ref).spread.toFixed(1)}</td>
 							<td class="px-(--pad-panel) py-2">
 								<span class="flex flex-wrap gap-1">
 									{#each flagsOf(tile.name) as flag (flag)}

@@ -10,7 +10,7 @@ export type StripReading = {
 	name: string;
 	rgb: [number, number, number];
 	lab: [number, number, number];
-	l_std: number;
+	spread: number;
 	saturated: number;
 	pixels: number;
 };

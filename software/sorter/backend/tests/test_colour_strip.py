@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 
 import cv2
 import numpy as np
@@ -258,3 +259,42 @@ def test_the_api_detects_keeps_and_reads_live(tmp_path, monkeypatch) -> None:
     assert again["detection"] is not None
 
     assert client.put("/api/colour-strip/settings", json={"min_chroma": 30}).json()["settings"]["min_chroma"] == 30
+
+
+def test_red_is_placed_on_its_face_when_its_side_shows() -> None:
+    # Red ends the strip, so the camera sees its side too: a darker red face
+    # beside it that pulls the red patch's middle off the tile.
+    img = frame()
+    x, y, d = stripCenters()[0]
+    back = (-math.cos(d), -math.sin(d))
+    drawTile(img, x + back[0] * SIDE * 0.6, y + back[1] * SIDE * 0.6, d, (110, 10, 12))
+    drawTile(img, x, y, d, LOOK["Red"])
+    result = find([img], Settings())
+    assertFound(result)
+
+
+def test_a_brighter_picture_keeps_black_even() -> None:
+    # Brightness spread, not CIELAB L: L would call a noisy black uneven.
+    looks = {name: tuple(min(255, int(c * 1.2)) for c in rgb) for name, rgb in LOOK.items()}
+    result = find([frame(looks=looks)], Settings())
+    assertFound(result)
+    assert result.detection.reference[-1].spread < Settings().max_unevenness
+
+
+def test_clipped_greys_are_called_saturated() -> None:
+    clipped = {"White": (255, 255, 255), "Light Bluish Gray": (255, 255, 255)}
+    result = find([frame(looks=clipped)], Settings())
+    assert result.detection is None
+    assert "saturated" in result.problems[0]
+
+
+@pytest.mark.skipif(not os.environ.get("SORTER_TEST_STRIP_FRAME"), reason="set SORTER_TEST_STRIP_FRAME to a C4 frame")
+def test_a_real_frame() -> None:
+    # A classification-camera frame with the strip in view, from a machine.
+    # Not committed (no binaries in the repo): point the variable at one.
+    img = cv2.imread(os.environ["SORTER_TEST_STRIP_FRAME"])
+    assert img is not None
+    result = find([img], Settings())
+    assert result.detection is not None, result.problems
+    lightness = [r.lab[0] for r in result.detection.reference[4:]]
+    assert lightness == sorted(lightness, reverse=True)
