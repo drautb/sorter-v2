@@ -21,7 +21,7 @@ from irl.config import (
     clampCameraPictureSettings,
     parseCameraDeviceSettings,
 )
-from .types import CameraFrame
+from .types import CameraFrame, LazyCameraFrame
 
 CAPTURE_MODE_SETTLE_S = 2.0
 CAPTURE_EXPECTED_FRAME_FALLBACK_S = 10.0
@@ -707,6 +707,96 @@ def _enable_raw_mjpeg_read(cap: cv2.VideoCapture, source: int | str, fourcc: str
         return False
 
 
+# camera_decode.on_demand: keep each MJPEG frame as its JPEG and decode it the
+# first time something reads it. Read from machine.toml when a capture loop
+# starts and changed live through setDecodeOnDemand (the tuning endpoint), so
+# the loop never reads the file per frame.
+_decode_on_demand: Optional[bool] = None
+# How many of the newest frames keep their decoded picture; older ones in the
+# ring buffer keep only the JPEG.
+ON_DEMAND_KEEP_DECODED = 3
+
+
+def decodeOnDemand() -> bool:
+    global _decode_on_demand
+    if _decode_on_demand is None:
+        try:
+            from toml_config import getCameraDecodeConfig
+
+            _decode_on_demand = bool(getCameraDecodeConfig()["on_demand"])
+        except Exception:
+            _decode_on_demand = False
+    return _decode_on_demand
+
+
+def setDecodeOnDemand(enabled: bool) -> None:
+    global _decode_on_demand
+    _decode_on_demand = bool(enabled)
+
+
+_SOF_MARKERS = frozenset({0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF})
+
+
+def _jpeg_size(buf: bytes) -> Optional[tuple[int, int]]:
+    """(width, height) from a JPEG's frame header, without decoding it; None
+    when the bytes are not a JPEG with one."""
+    n = len(buf)
+    if n < 4 or buf[0] != 0xFF or buf[1] != 0xD8:
+        return None
+    i = 2
+    while i + 4 <= n:
+        if buf[i] != 0xFF:
+            return None
+        marker = buf[i + 1]
+        if marker == 0xFF:  # fill byte
+            i += 1
+            continue
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:  # no length
+            i += 2
+            continue
+        length = (buf[i + 2] << 8) | buf[i + 3]
+        if marker in _SOF_MARKERS:
+            if i + 9 > n:
+                return None
+            height = (buf[i + 5] << 8) | buf[i + 6]
+            width = (buf[i + 7] << 8) | buf[i + 8]
+            return (width, height) if width and height else None
+        if marker == 0xDA or length < 2:  # start of scan: no frame header came first
+            return None
+        i += 2 + length
+    return None
+
+
+def _raw_mjpeg_bytes(frame: Optional[np.ndarray]) -> Optional[bytes]:
+    """The JPEG bytes of a ``cap.read()`` taken with CAP_PROP_CONVERT_RGB off;
+    None when the driver handed back a decoded picture or nothing usable."""
+    if frame is None or (frame.ndim == 3 and frame.shape[2] == 3):
+        return None
+    buf = np.ascontiguousarray(frame).reshape(-1)
+    if buf.size < 4 or buf[0] != 0xFF or buf[1] != 0xD8:
+        return None
+    return buf.tobytes()
+
+
+_ON_DEMAND_DECODE_FAILURE_LOGGED = False
+
+
+def _lazy_decoder(jpeg: bytes, size: tuple[int, int], settings: Any):
+    def decode() -> np.ndarray:
+        global _ON_DEMAND_DECODE_FAILURE_LOGGED
+        bgr = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if bgr is None:
+            # The header read, the picture did not. A grey frame of the right
+            # size keeps readers that expect a picture going.
+            if not _ON_DEMAND_DECODE_FAILURE_LOGGED:
+                _ON_DEMAND_DECODE_FAILURE_LOGGED = True
+                log.warning("on-demand decode: a camera JPEG failed to decode; using a grey frame")
+            bgr = np.full((size[1], size[0], 3), 128, dtype=np.uint8)
+        return apply_picture_settings(bgr, settings)
+
+    return decode
+
+
 def _decode_raw_mjpeg_read(frame: Optional[np.ndarray]) -> tuple[Optional[np.ndarray], Optional[bytes]]:
     """Split a ``cap.read()`` result taken with CAP_PROP_CONVERT_RGB off into
     ``(bgr, jpeg_bytes)``. The raw buffer arrives as a 1xN (or N) uint8 array
@@ -764,6 +854,8 @@ class CaptureThread:
         # 90-frame ring buffer (~3 s at 30 FPS) for burst-capture replay. The
         # GIL + deque.append atomicity lets us push without holding a lock.
         self._ring_buffer: deque[CameraFrame] = deque(maxlen=90)
+        # On-demand frames still allowed to keep their decoded picture.
+        self._keep_decoded: deque[LazyCameraFrame] = deque()
         self._picture_settings = clampCameraPictureSettings(config.picture_settings)
         self._device_settings = parseCameraDeviceSettingsForCapture(config.device_settings)
         self._picture_settings_lock = threading.Lock()
@@ -1183,14 +1275,24 @@ class CaptureThread:
             except Exception:
                 ret, frame = False, None
             raw_jpeg: bytes | None = None
-            if ret and raw_mjpeg_mode:
+            lazy_size: Optional[tuple[int, int]] = None
+            if ret and raw_mjpeg_mode and decodeOnDemand():
+                raw_jpeg = _raw_mjpeg_bytes(frame)
+                lazy_size = _jpeg_size(raw_jpeg) if raw_jpeg is not None else None
+                if lazy_size is None:
+                    # Not a JPEG we can size: decode it the usual way below.
+                    raw_jpeg = None
+            if ret and raw_mjpeg_mode and lazy_size is None:
                 frame, raw_jpeg = _decode_raw_mjpeg_read(frame)
                 if frame is None:
                     ret = False
             if ret:
                 read_failures = 0
                 if not is_url and width > 0 and height > 0:
-                    frame_h, frame_w = frame.shape[:2]
+                    if lazy_size is not None:
+                        frame_w, frame_h = lazy_size
+                    else:
+                        frame_h, frame_w = frame.shape[:2]
                     if (int(frame_w), int(frame_h)) != (int(width), int(height)):
                         now = time.time()
                         has_recent_expected = (
@@ -1214,14 +1316,25 @@ class CaptureThread:
                     post_stream_settings = None
                     post_stream_source = None
                 picture_settings = self.getPictureSettings()
-                geom_frame = apply_picture_settings(frame, picture_settings)
-                camera_frame = CameraFrame(
-                    raw=geom_frame,
-                    annotated=None,
-                    results=[],
-                    timestamp=time.time(),
-                    raw_jpeg=raw_jpeg,
-                )
+                if lazy_size is not None and raw_jpeg is not None:
+                    camera_frame = LazyCameraFrame(
+                        decode=_lazy_decoder(raw_jpeg, lazy_size, picture_settings),
+                        timestamp=time.time(),
+                        raw_jpeg=raw_jpeg,
+                        size=lazy_size,
+                    )
+                    self._keep_decoded.append(camera_frame)
+                    if len(self._keep_decoded) > ON_DEMAND_KEEP_DECODED:
+                        self._keep_decoded.popleft().forget()
+                else:
+                    geom_frame = apply_picture_settings(frame, picture_settings)
+                    camera_frame = CameraFrame(
+                        raw=geom_frame,
+                        annotated=None,
+                        results=[],
+                        timestamp=time.time(),
+                        raw_jpeg=raw_jpeg,
+                    )
                 self.latest_frame = camera_frame
                 self.frames_captured += 1
                 # deque.append is atomic under the GIL — no lock needed.

@@ -487,3 +487,32 @@ def setLinkMatchingConfig(updates: dict[str, Any]) -> dict[str, Any]:
         base.update(valid)
         config["link_matching"] = base
     return getLinkMatchingConfig()
+
+
+# ---------------------------------------------------------------------------
+# Camera decoding (experimental)
+# ---------------------------------------------------------------------------
+
+
+def getCameraDecodeConfig() -> dict[str, Any]:
+    # Both off by default. ``on_demand``: a camera's MJPEG frame is decoded
+    # the first time something reads it, not as it arrives, so a frame nobody
+    # looks at costs no decode and the ring buffer holds JPEGs, not pictures.
+    # ``hardware``: decode on the RK3588's video unit (not built yet).
+    config = machine_toml.read()
+    section = config.get("camera_decode")
+    section = section if isinstance(section, dict) else {}
+    return {
+        "on_demand": bool(section.get("on_demand", False)),
+        "hardware": bool(section.get("hardware", False)),
+    }
+
+
+def setCameraDecodeConfig(updates: dict[str, Any]) -> dict[str, Any]:
+    valid = {k: bool(updates[k]) for k in ("on_demand", "hardware") if k in updates}
+    with machine_toml.edit() as config:
+        existing = config.get("camera_decode")
+        base = dict(existing) if isinstance(existing, dict) else {}
+        base.update(valid)
+        config["camera_decode"] = base
+    return getCameraDecodeConfig()
