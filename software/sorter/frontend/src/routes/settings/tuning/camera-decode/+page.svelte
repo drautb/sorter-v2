@@ -2,6 +2,7 @@
 	import { getBackendHttpBase } from '$lib/backend';
 	import Alert from '$lib/components/ui/Alert.svelte';
 	import Badge from '$lib/components/ui/Badge.svelte';
+	import Button from '$lib/components/ui/Button.svelte';
 	import PageHeader from '$lib/components/ui/PageHeader.svelte';
 	import Panel from '$lib/components/ui/Panel.svelte';
 	import SettingRow from '$lib/components/ui/SettingRow.svelte';
@@ -11,7 +12,15 @@
 	// How the cameras' MJPEG frames are decoded. Each choice applies on the
 	// next frame, with no restart, so it can be flipped while watching the
 	// Monitoring page.
-	type Timing = { frames: number; average_ms: number | null; failures: number };
+	type Timing = {
+		frames: number;
+		average_ms: number | null;
+		failures: number;
+		// For the video unit: waiting for a free decoder, the decode, the copy out.
+		stages_ms: Record<string, number>;
+	};
+	type CameraTiming = { camera: string; size: string | null; software: Timing; hardware: Timing };
+	type TimingReport = { software: Timing; hardware: Timing; cameras: CameraTiming[] };
 	type HardwareStatus = {
 		checked: boolean;
 		available: boolean;
@@ -22,7 +31,7 @@
 	let onDemand = $state(false);
 	let hardware = $state(false);
 	let hwStatus = $state<HardwareStatus | null>(null);
-	let timing = $state<{ software: Timing; hardware: Timing } | null>(null);
+	let timing = $state<TimingReport | null>(null);
 	let loading = $state(true);
 	let saving = $state(false);
 	let error = $state<string | null>(null);
@@ -30,7 +39,7 @@
 	type Reply = {
 		config?: { on_demand?: boolean; hardware?: boolean };
 		hardware?: HardwareStatus;
-		timing?: { software: Timing; hardware: Timing };
+		timing?: TimingReport;
 	};
 	function apply(data: Reply) {
 		onDemand = Boolean(data.config?.on_demand);
@@ -39,14 +48,49 @@
 		timing = data.timing ?? null;
 	}
 
+	// The channel each camera feeds, as the rest of the app names them.
+	const CAMERA_NAMES: Record<string, string> = {
+		c_channel_2: 'C2',
+		c_channel_3: 'C3',
+		carousel: 'C4',
+		classification_channel: 'C4 · classification'
+	};
 	const timingRows = $derived(
 		timing
 			? [
-					{ name: 'The CPU', row: timing.software },
-					{ name: 'The video unit', row: timing.hardware }
+					...timing.cameras.map((c) => ({
+						key: c.camera,
+						name: CAMERA_NAMES[c.camera] ?? c.camera,
+						size: c.size ? c.size.replace('x', '×') : '–',
+						software: c.software,
+						hardware: c.hardware,
+						total: false
+					})),
+					{
+						key: '__all',
+						name: 'All cameras',
+						size: '',
+						software: timing.software,
+						hardware: timing.hardware,
+						total: true
+					}
 				]
 			: []
 	);
+	function ms(v: number | null | undefined): string {
+		return v == null ? '–' : `${v.toFixed(1)} ms`;
+	}
+
+	async function resetTiming() {
+		try {
+			const res = await fetch(`${getBackendHttpBase()}/api/tuning/camera-decode/reset-timing`, {
+				method: 'POST'
+			});
+			if (res.ok) apply(await res.json());
+		} catch {
+			// the numbers stay as they were
+		}
+	}
 
 	// The timings and the hardware's state, while the page is open.
 	async function refresh() {
@@ -160,30 +204,50 @@
 				<table class="data-table">
 					<thead>
 						<tr>
-							<th>Decoded on</th>
+							<th>Camera</th>
+							<th>Frame</th>
+							<th class="num">On the CPU</th>
 							<th class="num">Frames</th>
-							<th class="num">Average</th>
-							<th class="num">Failed</th>
+							<th class="num">On the video unit</th>
+							<th class="num">Frames</th>
+							<th class="num">Waiting</th>
+							<th class="num">Decoding</th>
+							<th class="num">Copying out</th>
 						</tr>
 					</thead>
 					<tbody>
-						{#each timingRows as { name, row } (name)}
-							<tr>
-								<td>{name}</td>
-								<td class="num">{row.frames.toLocaleString()}</td>
-								<td class="num"
-									>{row.average_ms == null ? '–' : `${row.average_ms.toFixed(1)} ms`}</td
-								>
-								<td class="num">{row.failures.toLocaleString()}</td>
+						{#each timingRows as r (r.key)}
+							{@const st = r.hardware.stages_ms ?? {}}
+							<tr class={r.total ? 'font-medium' : ''}>
+								<td>{r.name}</td>
+								<td>{r.size}</td>
+								<td class="num">{ms(r.software.average_ms)}</td>
+								<td class="num text-ink-muted">
+									{r.software.frames.toLocaleString()}{#if r.software.failures}{' '}
+										· {r.software.failures} failed{/if}
+								</td>
+								<td class="num">{ms(r.hardware.average_ms)}</td>
+								<td class="num text-ink-muted">
+									{r.hardware.frames.toLocaleString()}{#if r.hardware.failures}{' '}
+										· {r.hardware.failures} failed{/if}
+								</td>
+								<td class="num">{ms(st.wait)}</td>
+								<td class="num">{ms(st.decode)}</td>
+								<td class="num">{ms(st.copy)}</td>
 							</tr>
 						{/each}
 					</tbody>
 				</table>
 			</div>
+			<div class="border-t border-line px-2 py-1.5">
+				<Button size="sm" variant="ghost" onclick={resetTiming}>Start the averages again</Button>
+			</div>
 		</Panel>
 		<p class="mt-2 text-sm text-ink-muted">
-			Since the backend started, for every camera together. The average is the whole decode, picture
-			ready to use.
+			Average time per frame, picture ready to use, since the backend started or the averages were
+			started again. For the video unit it splits into waiting for a free decoder, the decode
+			itself, and copying the picture out of the decoder's memory. Start them again after changing a
+			setting, so the averages are of one way of working.
 		</p>
 	{/if}
 	<p class="mt-3 text-sm text-ink-muted">

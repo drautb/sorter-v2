@@ -248,11 +248,17 @@ def get_camera_decode() -> dict[str, Any]:
     return {
         "config": config,
         "hardware": hw_jpeg.status(),
-        "timing": {
-            "software": hw_jpeg.software_timing.asDict(),
-            "hardware": hw_jpeg.hardware_timing.asDict(),
-        },
+        "timing": hw_jpeg.timingReport(),
     }
+
+
+@router.post("/api/tuning/camera-decode/reset-timing")
+def reset_camera_decode_timing() -> dict[str, Any]:
+    # Start the averages again, e.g. after turning a setting on or off.
+    from vision import hw_jpeg
+
+    hw_jpeg.resetTiming()
+    return get_camera_decode()
 
 
 @router.post("/api/tuning/camera-decode")

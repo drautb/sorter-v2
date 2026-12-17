@@ -760,7 +760,9 @@ def setDecodeHardware(enabled: bool) -> None:
     _decode_hardware = bool(enabled)
 
 
-def _decode_jpeg(buf: np.ndarray | bytes, size: Optional[tuple[int, int]] = None) -> Optional[np.ndarray]:
+def _decode_jpeg(
+    buf: np.ndarray | bytes, size: Optional[tuple[int, int]] = None, camera: str = ""
+) -> Optional[np.ndarray]:
     """BGR for one camera JPEG: on the video unit when camera_decode.hardware
     is on and it works, else with OpenCV. Both are timed (hw_jpeg keeps the
     figures) so the Camera decoding page can compare them."""
@@ -770,16 +772,21 @@ def _decode_jpeg(buf: np.ndarray | bytes, size: Optional[tuple[int, int]] = None
         data = buf if isinstance(buf, bytes) else np.ascontiguousarray(buf).reshape(-1).tobytes()
         hw_size = size or _jpeg_size(data)
         if hw_size is not None:
-            out = hw_jpeg.decode(data, hw_size)
+            out = hw_jpeg.decode(data, hw_size, camera)
             if out is not None:
                 return out
     arr = np.frombuffer(buf, dtype=np.uint8) if isinstance(buf, bytes) else buf
     t0 = time.perf_counter()
     bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if bgr is None:
-        hw_jpeg.software_timing.failures += 1
+        hw_jpeg.recordDecode("software", camera, None)
     else:
-        hw_jpeg.software_timing.add((time.perf_counter() - t0) * 1000.0)
+        hw_jpeg.recordDecode(
+            "software",
+            camera,
+            (time.perf_counter() - t0) * 1000.0,
+            size=(int(bgr.shape[1]), int(bgr.shape[0])),
+        )
     return bgr
 
 
@@ -830,10 +837,10 @@ def _raw_mjpeg_bytes(frame: Optional[np.ndarray]) -> Optional[bytes]:
 _ON_DEMAND_DECODE_FAILURE_LOGGED = False
 
 
-def _lazy_decoder(jpeg: bytes, size: tuple[int, int], settings: Any):
+def _lazy_decoder(jpeg: bytes, size: tuple[int, int], settings: Any, camera: str = ""):
     def decode() -> np.ndarray:
         global _ON_DEMAND_DECODE_FAILURE_LOGGED
-        bgr = _decode_jpeg(jpeg, size)
+        bgr = _decode_jpeg(jpeg, size, camera)
         if bgr is None:
             # The header read, the picture did not. A grey frame of the right
             # size keeps readers that expect a picture going.
@@ -846,7 +853,9 @@ def _lazy_decoder(jpeg: bytes, size: tuple[int, int], settings: Any):
     return decode
 
 
-def _decode_raw_mjpeg_read(frame: Optional[np.ndarray]) -> tuple[Optional[np.ndarray], Optional[bytes]]:
+def _decode_raw_mjpeg_read(
+    frame: Optional[np.ndarray], camera: str = ""
+) -> tuple[Optional[np.ndarray], Optional[bytes]]:
     """Split a ``cap.read()`` result taken with CAP_PROP_CONVERT_RGB off into
     ``(bgr, jpeg_bytes)``. The raw buffer arrives as a 1xN (or N) uint8 array
     starting with the JPEG SOI marker. A driver that ignored the flag hands us
@@ -860,7 +869,7 @@ def _decode_raw_mjpeg_read(frame: Optional[np.ndarray]) -> tuple[Optional[np.nda
     buf = np.ascontiguousarray(frame).reshape(-1)
     if buf.size < 4 or buf[0] != 0xFF or buf[1] != 0xD8:
         return None, None
-    bgr = _decode_jpeg(buf)
+    bgr = _decode_jpeg(buf, camera=camera)
     if bgr is None:
         return None, None
     return bgr, buf.tobytes()
@@ -1332,7 +1341,7 @@ class CaptureThread:
                     # Not a JPEG we can size: decode it the usual way below.
                     raw_jpeg = None
             if ret and raw_mjpeg_mode and lazy_size is None:
-                frame, raw_jpeg = _decode_raw_mjpeg_read(frame)
+                frame, raw_jpeg = _decode_raw_mjpeg_read(frame, self.name)
                 if frame is None:
                     ret = False
             if ret:
@@ -1367,7 +1376,7 @@ class CaptureThread:
                 picture_settings = self.getPictureSettings()
                 if lazy_size is not None and raw_jpeg is not None:
                     camera_frame = LazyCameraFrame(
-                        decode=_lazy_decoder(raw_jpeg, lazy_size, picture_settings),
+                        decode=_lazy_decoder(raw_jpeg, lazy_size, picture_settings, self.name),
                         timestamp=time.time(),
                         raw_jpeg=raw_jpeg,
                         size=lazy_size,
