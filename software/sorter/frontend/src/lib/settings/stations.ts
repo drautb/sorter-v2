@@ -21,11 +21,7 @@ import {
 	CLASSIFICATION_CHANNEL_STEPPER_LABEL
 } from '$lib/settings/stepper-control';
 
-export type CameraRole =
-	| 'c_channel_2'
-	| 'c_channel_3'
-	| 'carousel'
-	| 'classification_channel';
+export type CameraRole = 'c_channel_2' | 'c_channel_3' | 'carousel' | 'classification_channel';
 
 // The channels with zones: C2, C3 and the classification channel (C4).
 export type ZoneChannelId = 2 | 3 | 4;
@@ -45,11 +41,7 @@ export type EndstopConfig = {
 	homeCancelEndpoint: string;
 };
 
-export type StationSlug =
-	| 'c-channel-1'
-	| 'c-channel-2'
-	| 'c-channel-3'
-	| 'classification-channel';
+export type StationSlug = 'c-channel-1' | 'c-channel-2' | 'c-channel-3' | 'classification-channel';
 
 // A page that belongs to a side nav item, listed indented under it.
 export type SettingsNavChild = {
@@ -206,6 +198,11 @@ export const tuningNavItems: SettingsNavItem[] = [
 		href: '/settings/tuning/piece-link',
 		label: 'Piece link (experimental)',
 		icon: SlidersHorizontal
+	},
+	{
+		href: '/settings/tuning/camera-decode',
+		label: 'Camera decoding (experimental)',
+		icon: SlidersHorizontal
 	}
 ];
 
@@ -301,7 +298,6 @@ export const settingsNavGroups: { label?: string; items: SettingsNavItem[] }[] =
 		},
 		[{ items: [] }]
 	);
-
 
 export function getStationPageConfig(slug: string): StationPageConfig | undefined {
 	return stationPageConfigs.find((station) => station.slug === slug);

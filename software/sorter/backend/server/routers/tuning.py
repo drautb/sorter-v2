@@ -18,6 +18,8 @@ from toml_config import (
     setClassificationProviders,
     getLinkMatchingConfig,
     setLinkMatchingConfig,
+    getCameraDecodeConfig,
+    setCameraDecodeConfig,
 )
 from classification.providers import COLOR_PROVIDER_SPECS, MOLD_PROVIDER_SPECS
 from subsystems.classification_channel.two_piece.rev01_config import FIELD_META
@@ -231,4 +233,22 @@ def set_link_matching(body: dict[str, Any]) -> dict[str, Any]:
     # Drop cached sessions so switching models (or re-enabling after a failed
     # load) takes effect without a restart.
     link_matcher.invalidateCache()
+    return {"config": updated}
+
+
+@router.get("/api/tuning/camera-decode")
+def get_camera_decode() -> dict[str, Any]:
+    return {"config": getCameraDecodeConfig()}
+
+
+@router.post("/api/tuning/camera-decode")
+def set_camera_decode(body: dict[str, Any]) -> dict[str, Any]:
+    # Takes effect on the next frame each camera reads: no restart.
+    from vision.camera import setDecodeOnDemand
+
+    try:
+        updated = setCameraDecodeConfig(body)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    setDecodeOnDemand(updated["on_demand"])
     return {"config": updated}
