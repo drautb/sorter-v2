@@ -734,6 +734,55 @@ def setDecodeOnDemand(enabled: bool) -> None:
     _decode_on_demand = bool(enabled)
 
 
+# camera_decode.hardware: decode the JPEGs on the RK3588's video unit
+# (vision/hw_jpeg.py), falling back to software per frame.
+_decode_hardware: Optional[bool] = None
+
+
+def decodeHardware() -> bool:
+    global _decode_hardware
+    if _decode_hardware is None:
+        try:
+            from toml_config import getCameraDecodeConfig
+
+            _decode_hardware = bool(getCameraDecodeConfig()["hardware"])
+        except Exception:
+            _decode_hardware = False
+    return _decode_hardware
+
+
+def setDecodeHardware(enabled: bool) -> None:
+    global _decode_hardware
+    from . import hw_jpeg
+
+    if enabled and not _decode_hardware:
+        hw_jpeg.reset()  # check again: something may have been installed
+    _decode_hardware = bool(enabled)
+
+
+def _decode_jpeg(buf: np.ndarray | bytes, size: Optional[tuple[int, int]] = None) -> Optional[np.ndarray]:
+    """BGR for one camera JPEG: on the video unit when camera_decode.hardware
+    is on and it works, else with OpenCV. Both are timed (hw_jpeg keeps the
+    figures) so the Camera decoding page can compare them."""
+    from . import hw_jpeg
+
+    if decodeHardware():
+        data = buf if isinstance(buf, bytes) else np.ascontiguousarray(buf).reshape(-1).tobytes()
+        hw_size = size or _jpeg_size(data)
+        if hw_size is not None:
+            out = hw_jpeg.decode(data, hw_size)
+            if out is not None:
+                return out
+    arr = np.frombuffer(buf, dtype=np.uint8) if isinstance(buf, bytes) else buf
+    t0 = time.perf_counter()
+    bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if bgr is None:
+        hw_jpeg.software_timing.failures += 1
+    else:
+        hw_jpeg.software_timing.add((time.perf_counter() - t0) * 1000.0)
+    return bgr
+
+
 _SOF_MARKERS = frozenset({0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF})
 
 
@@ -784,7 +833,7 @@ _ON_DEMAND_DECODE_FAILURE_LOGGED = False
 def _lazy_decoder(jpeg: bytes, size: tuple[int, int], settings: Any):
     def decode() -> np.ndarray:
         global _ON_DEMAND_DECODE_FAILURE_LOGGED
-        bgr = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+        bgr = _decode_jpeg(jpeg, size)
         if bgr is None:
             # The header read, the picture did not. A grey frame of the right
             # size keeps readers that expect a picture going.
@@ -811,7 +860,7 @@ def _decode_raw_mjpeg_read(frame: Optional[np.ndarray]) -> tuple[Optional[np.nda
     buf = np.ascontiguousarray(frame).reshape(-1)
     if buf.size < 4 or buf[0] != 0xFF or buf[1] != 0xD8:
         return None, None
-    bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+    bgr = _decode_jpeg(buf)
     if bgr is None:
         return None, None
     return bgr, buf.tobytes()

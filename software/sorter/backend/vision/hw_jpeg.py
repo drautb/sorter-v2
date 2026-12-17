@@ -1,0 +1,326 @@
+"""JPEG decode on the RK3588's video unit (camera_decode.hardware, experimental).
+
+A drop-in for ``cv2.imdecode`` on the camera's MJPEG frames: hand it one JPEG,
+get back a BGR picture. The capture loop keeps reading the camera with OpenCV
+(so the recording tee and on-demand decoding work unchanged) and only the
+decode moves. Each decode pushes the JPEG through a small GStreamer pipeline,
+
+    appsrc (image/jpeg) -> mppjpegdec -> appsink
+
+asking mppjpegdec for BGR, which it produces with the RGA (the chip's 2D
+unit), so the CPU does not convert. A decoder whose mppjpegdec cannot give BGR
+falls back to NV12 and a CPU conversion; ``status()`` says which one runs, and
+the decode times are kept for software and hardware alike so the two can be
+compared on the Camera decoding page.
+
+The first try at this (June 2026, removed in 6056b3307) converted NV12 to BGR
+on the CPU for every frame and came out slower than plain OpenCV; this one
+measures instead of assuming.
+
+Needs, on the Orange Pi: the Rockchip MPP GStreamer plugin and PyGObject,
+which ``software/scripts/install-hw-decode.sh`` installs. PyGObject goes into
+``HW_SITE_DIR`` rather than the backend's environment, which ``uv sync``
+keeps exactly to the lock file. Anything missing leaves ``available()`` False
+with the reason, and every caller falls back to software.
+"""
+
+from __future__ import annotations
+
+import logging
+import platform
+import queue
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+import cv2
+import numpy as np
+
+log = logging.getLogger(__name__)
+
+# Where install-hw-decode.sh puts PyGObject, beside the backend's .venv.
+HW_SITE_DIR = Path(__file__).resolve().parents[1] / ".hw_decode_site"
+
+# One decoder per camera is plenty; decodes beyond that wait their turn.
+MAX_DECODERS = 3
+_PULL_TIMEOUT_NS = 1_000_000_000
+# Bringing several MPP decoders up at once races the driver ("client N driver
+# is not ready!"): create them one at a time, retrying.
+_CREATE_ATTEMPTS = 3
+_CREATE_RETRY_S = 0.4
+# This many failures in a row and the hardware path stands down until the
+# setting is turned off and on again.
+_GIVE_UP_AFTER = 20
+
+
+class _Timing:
+    __slots__ = ("count", "total_ms", "failures")
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.total_ms = 0.0
+        self.failures = 0
+
+    def add(self, ms: float) -> None:
+        self.count += 1
+        self.total_ms += ms
+
+    def asDict(self) -> dict[str, Any]:
+        return {
+            "frames": self.count,
+            "average_ms": round(self.total_ms / self.count, 2) if self.count else None,
+            "failures": self.failures,
+        }
+
+
+software_timing = _Timing()
+hardware_timing = _Timing()
+
+_lock = threading.Lock()
+_gst: Optional[tuple[Any, Any, Any]] = None  # (Gst, GstApp, GstVideo)
+_available: Optional[bool] = None
+_reason = "not checked yet"
+_mode: Optional[str] = None  # "BGR via RGA" or "NV12, converted on the CPU"
+_pool: "queue.Queue[_Decoder]" = queue.Queue()
+_created = 0
+_create_lock = threading.Lock()
+_consecutive_failures = 0
+
+
+def _importGst() -> tuple[Any, Any, Any]:
+    if HW_SITE_DIR.is_dir() and str(HW_SITE_DIR) not in sys.path:
+        sys.path.append(str(HW_SITE_DIR))
+    import gi
+
+    gi.require_version("Gst", "1.0")
+    gi.require_version("GstApp", "1.0")
+    gi.require_version("GstVideo", "1.0")
+    from gi.repository import Gst, GstApp, GstVideo
+
+    Gst.init(None)
+    return Gst, GstApp, GstVideo
+
+
+def _testJpeg() -> tuple[bytes, tuple[int, int]]:
+    img = np.zeros((64, 64, 3), dtype=np.uint8)
+    img[:32, :32] = (255, 0, 0)
+    ok, buf = cv2.imencode(".jpg", img)
+    if not ok:
+        raise RuntimeError("could not make a test JPEG")
+    return buf.tobytes(), (64, 64)
+
+
+class _Decoder:
+    """One appsrc -> mppjpegdec -> appsink pipeline, used by one decode at a time."""
+
+    def __init__(self, gst: tuple[Any, Any, Any], ask_bgr: bool) -> None:
+        Gst, _, _ = gst
+        self._gst = gst
+        dec = "mppjpegdec format=BGR" if ask_bgr else "mppjpegdec"
+        self._pipeline = Gst.parse_launch(
+            "appsrc name=src is-live=false do-timestamp=true format=time "
+            f"! {dec} "
+            "! appsink name=sink sync=false emit-signals=false max-buffers=2"
+        )
+        self._src = self._pipeline.get_by_name("src")
+        self._sink = self._pipeline.get_by_name("sink")
+        self._size: Optional[tuple[int, int]] = None
+        if self._pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            raise RuntimeError("the decode pipeline would not start")
+
+    def close(self) -> None:
+        try:
+            self._pipeline.set_state(self._gst[0].State.NULL)
+        except Exception:
+            pass
+
+    def decode(self, jpeg: bytes, size: tuple[int, int]) -> tuple[np.ndarray, str]:
+        Gst, _, GstVideo = self._gst
+        if size != self._size:
+            self._src.set_property(
+                "caps",
+                Gst.Caps.from_string(
+                    f"image/jpeg,width={size[0]},height={size[1]},framerate=0/1,parsed=true"
+                ),
+            )
+            self._size = size
+        if self._src.emit("push-buffer", Gst.Buffer.new_wrapped(jpeg)) != Gst.FlowReturn.OK:
+            raise RuntimeError("the decoder refused the frame")
+        sample = self._sink.emit("try-pull-sample", _PULL_TIMEOUT_NS)
+        if sample is None:
+            raise RuntimeError("the decoder gave nothing back")
+        info = GstVideo.VideoInfo.new_from_caps(sample.get_caps())
+        fmt = info.finfo.name if info.finfo is not None else "?"
+        buffer = sample.get_buffer()
+        ok, mapped = buffer.map(Gst.MapFlags.READ)
+        if not ok:
+            raise RuntimeError("could not read the decoded frame")
+        try:
+            data = np.frombuffer(mapped.data, dtype=np.uint8)
+            return _toBgr(
+                data, fmt, info.width, info.height, list(info.stride), list(info.offset)
+            )
+        finally:
+            buffer.unmap(mapped)
+
+
+def _toBgr(
+    data: np.ndarray, fmt: str, w: int, h: int, stride: list[int], offset: list[int]
+) -> tuple[np.ndarray, str]:
+    """A BGR picture from a decoded frame's bytes, whose rows may be padded
+    (``stride`` per plane, in bytes, and where each plane starts)."""
+    if fmt in ("BGR", "RGB"):
+        rows = data[offset[0] : offset[0] + h * stride[0]].reshape(h, stride[0])
+        out = rows[:, : w * 3].reshape(h, w, 3).copy()
+        if fmt == "RGB":
+            return cv2.cvtColor(out, cv2.COLOR_RGB2BGR), "RGB via RGA, swapped on the CPU"
+        return out, "BGR via RGA"
+    if fmt == "NV12":
+        y = data[offset[0] : offset[0] + h * stride[0]].reshape(h, stride[0])[:, :w]
+        uv = data[offset[1] : offset[1] + (h // 2) * stride[1]].reshape(h // 2, stride[1])[:, :w]
+        uv = np.ascontiguousarray(uv).reshape(h // 2, w // 2, 2)  # U,V pairs
+        return cv2.cvtColorTwoPlane(y, uv, cv2.COLOR_YUV2BGR_NV12), "NV12, converted on the CPU"
+    raise RuntimeError(f"the decoder gave {fmt}, which this does not read")
+
+
+def _newDecoder() -> "_Decoder":
+    """A working decoder, BGR from the RGA if this mppjpegdec offers it."""
+    global _mode
+    assert _gst is not None
+    jpeg, size = _testJpeg()
+    last: Optional[Exception] = None
+    with _create_lock:
+        for attempt in range(_CREATE_ATTEMPTS):
+            for ask_bgr in (True, False):
+                decoder: Optional[_Decoder] = None
+                try:
+                    decoder = _Decoder(_gst, ask_bgr)
+                    out, mode = decoder.decode(jpeg, size)
+                    if out.shape != (64, 64, 3):
+                        raise RuntimeError(f"test frame came back {out.shape}")
+                    _mode = mode
+                    return decoder
+                except Exception as exc:  # property missing, driver busy, ...
+                    last = exc
+                    if decoder is not None:
+                        decoder.close()
+            time.sleep(_CREATE_RETRY_S * (attempt + 1))
+    raise RuntimeError(f"no working mppjpegdec decoder: {last}")
+
+
+def available() -> bool:
+    """Whether the hardware path can run here. Checked once, then remembered
+    (``reset()`` checks again)."""
+    global _available, _reason, _gst, _created
+    with _lock:
+        if _available is not None:
+            return _available
+        if platform.system() != "Linux":
+            _available, _reason = False, "only on Linux (the Orange Pi)"
+            return False
+        try:
+            _gst = _importGst()
+        except Exception as exc:
+            _available = False
+            _reason = (
+                "PyGObject or GStreamer is not installed "
+                f"(run software/scripts/install-hw-decode.sh): {exc}"
+            )
+            return False
+        if _gst[0].ElementFactory.find("mppjpegdec") is None:
+            _available, _reason = False, "the Rockchip MPP GStreamer plugin (mppjpegdec) is not installed"
+            return False
+        try:
+            _pool.put(_newDecoder())
+            _created = 1
+        except Exception as exc:
+            _available, _reason = False, str(exc)
+            return False
+        _available, _reason = True, "mppjpegdec"
+        log.warning("hardware JPEG decode ready (%s)", _mode)
+        return True
+
+
+def reset() -> None:
+    """Forget the availability check and the decoders, so turning the setting
+    on again tries afresh."""
+    global _available, _reason, _created, _consecutive_failures
+    with _lock:
+        while True:
+            try:
+                _pool.get_nowait().close()
+            except queue.Empty:
+                break
+        _available, _reason, _created, _consecutive_failures = None, "not checked yet", 0, 0
+
+
+def status() -> dict[str, Any]:
+    return {
+        "checked": _available is not None,
+        "available": bool(_available),
+        "reason": _reason,
+        "mode": _mode,
+        "decoders": _created,
+    }
+
+
+def _acquire() -> Optional[_Decoder]:
+    global _created
+    try:
+        return _pool.get_nowait()
+    except queue.Empty:
+        pass
+    with _lock:
+        make = _created < MAX_DECODERS
+        if make:
+            _created += 1
+    if make:
+        try:
+            return _newDecoder()
+        except Exception:
+            with _lock:
+                _created -= 1
+            raise
+    try:
+        return _pool.get(timeout=1.0)
+    except queue.Empty:
+        return None
+
+
+def decode(jpeg: bytes, size: tuple[int, int]) -> Optional[np.ndarray]:
+    """BGR for one JPEG of ``size`` (width, height), or None when the hardware
+    path is not there or this frame failed: the caller decodes in software."""
+    global _created, _consecutive_failures, _available, _reason
+    if not available():
+        return None
+    t0 = time.perf_counter()
+    decoder: Optional[_Decoder] = None
+    try:
+        decoder = _acquire()
+        if decoder is None:
+            return None  # every decoder busy: software takes this one
+        out, _ = decoder.decode(jpeg, size)
+    except Exception as exc:
+        hardware_timing.failures += 1
+        _consecutive_failures += 1
+        if decoder is not None:
+            decoder.close()
+            with _lock:
+                _created -= 1
+            decoder = None
+        if _consecutive_failures == 1:
+            log.warning("hardware JPEG decode failed, decoding in software: %s", exc)
+        if _consecutive_failures >= _GIVE_UP_AFTER:
+            with _lock:
+                _available = False
+                _reason = f"stood down after {_GIVE_UP_AFTER} failures in a row: {exc}"
+            log.warning("hardware JPEG decode %s", _reason)
+        return None
+    finally:
+        if decoder is not None:
+            _pool.put(decoder)
+    _consecutive_failures = 0
+    hardware_timing.add((time.perf_counter() - t0) * 1000.0)
+    return out
