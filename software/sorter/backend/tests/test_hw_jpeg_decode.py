@@ -11,8 +11,7 @@ from vision import hw_jpeg
 @pytest.fixture(autouse=True)
 def _clean():
     hw_jpeg.reset()
-    hw_jpeg.software_timing.__init__()
-    hw_jpeg.hardware_timing.__init__()
+    hw_jpeg.resetTiming()
     yield
     camera.setDecodeHardware(False)
     hw_jpeg.reset()
@@ -63,7 +62,8 @@ class _FakeDecoder:
     def decode(self, jpeg: bytes, size):
         if self.fail:
             raise RuntimeError("driver busy")
-        return np.zeros((size[1], size[0], 3), dtype=np.uint8) + 7, "BGR via RGA"
+        out = np.zeros((size[1], size[0], 3), dtype=np.uint8) + 7
+        return out, "BGR via RGA", {"decode": 4.0, "copy": 6.0}
 
     def close(self) -> None:
         self.closed = True
@@ -79,9 +79,14 @@ def test_hardware_output_is_used_and_timed(monkeypatch) -> None:
     _pretendAvailable(monkeypatch)
     camera.setDecodeHardware(True)
     hw_jpeg._available = True  # setDecodeHardware reset the check
-    out = camera._decode_jpeg(_jpeg())
+    out = camera._decode_jpeg(_jpeg(), camera="classification_channel")
     assert out.shape == (48, 64, 3) and int(out[0, 0, 0]) == 7
     assert hw_jpeg.hardware_timing.count == 1 and hw_jpeg.software_timing.count == 0
+    report = hw_jpeg.timingReport()
+    (cam,) = report["cameras"]
+    assert cam["camera"] == "classification_channel" and cam["size"] == "64x48"
+    stages = cam["hardware"]["stages_ms"]
+    assert stages["decode"] == 4.0 and stages["copy"] == 6.0 and stages["wait"] >= 0
     assert hw_jpeg._created == 1 and hw_jpeg._pool.qsize() == 1  # handed back
 
 
@@ -97,3 +102,21 @@ def test_failures_fall_back_and_then_stand_down(monkeypatch) -> None:
     before = hw_jpeg.hardware_timing.failures
     camera._decode_jpeg(_jpeg())
     assert hw_jpeg.hardware_timing.failures == before  # no longer tried
+
+
+def test_software_decodes_are_kept_per_camera() -> None:
+    camera._decode_jpeg(_jpeg(64, 48), camera="c_channel_2")
+    camera._decode_jpeg(_jpeg(64, 48), camera="c_channel_2")
+    camera._decode_jpeg(_jpeg(128, 96), camera="classification_channel")
+    camera._decode_jpeg(b"\xff\xd8broken", camera="classification_channel")
+    by = {c["camera"]: c for c in hw_jpeg.timingReport()["cameras"]}
+    assert by["c_channel_2"]["software"]["frames"] == 2 and by["c_channel_2"]["size"] == "64x48"
+    assert by["classification_channel"]["software"]["frames"] == 1
+    assert by["classification_channel"]["software"]["failures"] == 1
+    assert hw_jpeg.timingReport()["software"]["frames"] == 3
+    hw_jpeg.resetTiming()
+    assert hw_jpeg.timingReport() == {
+        "software": hw_jpeg.software_timing.asDict(),
+        "hardware": hw_jpeg.hardware_timing.asDict(),
+        "cameras": [],
+    }
