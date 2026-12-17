@@ -498,7 +498,8 @@ def getCameraDecodeConfig() -> dict[str, Any]:
     # Both off by default. ``on_demand``: a camera's MJPEG frame is decoded
     # the first time something reads it, not as it arrives, so a frame nobody
     # looks at costs no decode and the ring buffer holds JPEGs, not pictures.
-    # ``hardware``: decode on the RK3588's video unit (not built yet).
+    # ``hardware``: decode them on the RK3588's video unit (vision/hw_jpeg.py),
+    # falling back to software per frame; needs install-hw-decode.sh.
     config = machine_toml.read()
     section = config.get("camera_decode")
     section = section if isinstance(section, dict) else {}

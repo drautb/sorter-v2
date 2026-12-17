@@ -238,17 +238,32 @@ def set_link_matching(body: dict[str, Any]) -> dict[str, Any]:
 
 @router.get("/api/tuning/camera-decode")
 def get_camera_decode() -> dict[str, Any]:
-    return {"config": getCameraDecodeConfig()}
+    # The settings, whether the hardware path can run here (checked the first
+    # time it is asked for), and how long decodes take each way.
+    from vision import hw_jpeg
+
+    config = getCameraDecodeConfig()
+    if config["hardware"]:
+        hw_jpeg.available()
+    return {
+        "config": config,
+        "hardware": hw_jpeg.status(),
+        "timing": {
+            "software": hw_jpeg.software_timing.asDict(),
+            "hardware": hw_jpeg.hardware_timing.asDict(),
+        },
+    }
 
 
 @router.post("/api/tuning/camera-decode")
 def set_camera_decode(body: dict[str, Any]) -> dict[str, Any]:
     # Takes effect on the next frame each camera reads: no restart.
-    from vision.camera import setDecodeOnDemand
+    from vision.camera import setDecodeHardware, setDecodeOnDemand
 
     try:
         updated = setCameraDecodeConfig(body)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     setDecodeOnDemand(updated["on_demand"])
-    return {"config": updated}
+    setDecodeHardware(updated["hardware"])
+    return get_camera_decode()
