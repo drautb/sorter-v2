@@ -40,6 +40,24 @@ def get_system_processes() -> Dict[str, Any]:
     return getProcessTable().snapshot()
 
 
+@router.get("/api/system/cameras")
+def get_system_cameras() -> Dict[str, Any]:
+    # Each camera's frames a second captured and decoded, and its decode
+    # time (Settings -> Performance), since the request before.
+    from vision import decode_timing
+
+    return {"cameras": decode_timing.report()}
+
+
+@router.post("/api/system/cameras/reset-timing")
+def reset_system_camera_timing() -> Dict[str, Any]:
+    # Start the decode averages again, e.g. after changing a setting.
+    from vision import decode_timing
+
+    decode_timing.resetTiming()
+    return get_system_cameras()
+
+
 @router.get("/api/system/storage")
 def get_system_storage() -> Dict[str, Any]:
     # The database and each store of files on the card, against their caps

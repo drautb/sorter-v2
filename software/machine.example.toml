@@ -109,11 +109,8 @@ classification_channel = 2
 # on_demand: keep each MJPEG frame as the camera's JPEG and decode it the first
 # time something reads it, so frames nobody uses cost no CPU and the 90-frame
 # ring buffer holds JPEGs instead of pictures.
-# hardware: decode them on the RK3588's video unit instead of the CPU, falling
-# back to the CPU per frame. Needs software/scripts/install-hw-decode.sh once.
 # [camera_decode]
 # on_demand = false
-# hardware = false
 # decode_ahead = ["classification_channel"]  # on_demand only: decode these cameras' frames as they arrive, on two threads each
 
 [stepper_current_overrides]

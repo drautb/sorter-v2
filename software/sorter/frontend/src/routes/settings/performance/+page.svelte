@@ -8,6 +8,8 @@
 	import Select from '$lib/components/ui/Select.svelte';
 	import Stat from '$lib/components/ui/Stat.svelte';
 	import PageHeader from '$lib/components/ui/PageHeader.svelte';
+	import Button from '$lib/components/ui/Button.svelte';
+	import { ROLE_LABELS } from '$lib/settings/cameras';
 
 	const ctx = getMachineContext();
 
@@ -55,7 +57,10 @@
 	}
 	function deriveProfile(snap: Snapshot | null | undefined): Profile {
 		const perf_ms: Record<string, any> = (snap?.perf_ms ?? {}) as Record<string, any>;
-		const counts: Record<string, number> = (snap?.perf_total_counts ?? {}) as Record<string, number>;
+		const counts: Record<string, number> = (snap?.perf_total_counts ?? {}) as Record<
+			string,
+			number
+		>;
 		const throughput: Record<string, any> = (snap?.throughput ?? {}) as Record<string, any>;
 		const snapCounts: Record<string, any> = (snap?.counts ?? {}) as Record<string, any>;
 		const running = num(throughput.running_time_s);
@@ -127,6 +132,45 @@
 	let rangeIdx = $state(2);
 	const windowS = $derived(RANGES[rangeIdx].window_s);
 
+	// Each camera's frames: captured and decoded a second, and decode time.
+	type CameraFrames = {
+		camera: string;
+		size: string | null;
+		captured_fps: number | null;
+		decoded_fps: number | null;
+		decodes: number;
+		decode_ms: number | null;
+		failures: number;
+		ahead_dropped: number;
+	};
+	const CAMERA_LABELS: Record<string, string> = ROLE_LABELS;
+	let cameraFrames = $state<CameraFrames[]>([]);
+	async function loadCameraFrames() {
+		try {
+			const res = await fetch(`${backendBase()}/api/system/cameras`);
+			if (res.ok) cameraFrames = (await res.json()).cameras ?? [];
+		} catch {
+			// the next one will do
+		}
+	}
+	async function resetCameraTiming() {
+		try {
+			const res = await fetch(`${backendBase()}/api/system/cameras/reset-timing`, {
+				method: 'POST'
+			});
+			if (res.ok) cameraFrames = (await res.json()).cameras ?? [];
+		} catch {
+			// the numbers stay as they were
+		}
+	}
+	function capturedInk(v: number | null): string {
+		const tone = hzTone(v, 28, 20);
+		return tone ? TONE_INK[tone] : '';
+	}
+	function fmtFps(v: number | null): string {
+		return v == null ? '–' : v.toFixed(1);
+	}
+
 	let rows = $state<any[]>([]);
 	let windowRates = $state<any>({ hz: {}, cameras_hz: {}, current: {} });
 	let historyError = $state<string | null>(null);
@@ -151,7 +195,11 @@
 	$effect(() => {
 		void windowS; // re-run on range change
 		void loadHistory();
-		const id = setInterval(() => void loadHistory(), 2500);
+		void loadCameraFrames();
+		const id = setInterval(() => {
+			void loadHistory();
+			void loadCameraFrames();
+		}, 2500);
 		return () => clearInterval(id);
 	});
 
@@ -182,7 +230,13 @@
 	const cameraIds = $derived(liveProfile.cameras.map((c) => c.source_id));
 
 	// ── Past-run comparison ─────────────────────────────────────────────────
-	type RecordItem = { record_id: string; run_id: string; started_at: number; ended_at: number; total_pieces: number };
+	type RecordItem = {
+		record_id: string;
+		run_id: string;
+		started_at: number;
+		ended_at: number;
+		total_pieces: number;
+	};
 	let records = $state<RecordItem[]>([]);
 	let selectedRecordId = $state<string>('');
 	let compareProfile = $state<Profile | null>(null);
@@ -244,7 +298,11 @@
 		return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
 	}
 	type Tone = 'success' | 'warning' | 'danger' | undefined;
-	const TONE_INK = { success: 'text-success-ink', warning: 'text-warning-ink', danger: 'text-danger-ink' };
+	const TONE_INK = {
+		success: 'text-success-ink',
+		warning: 'text-warning-ink',
+		danger: 'text-danger-ink'
+	};
 	// Lower is better (latency, age): good < warn < bad.
 	function msTone(v: number | null, good: number, warn: number): Tone {
 		if (v == null) return undefined;
@@ -291,10 +349,34 @@
 
 	<Panel title="Decision loop" flush>
 		{@render stats([
-			{ label: 'Decisions a second', value: fmtHz(liveProfile.decision_hz), unit: 'Hz', hint: 'Classification ticks', tone: hzTone(liveProfile.decision_hz, 60, 30) },
-			{ label: 'Decision data age', value: fmtMs(liveProfile.decision_frame_age_ms), unit: 'ms', hint: 'Age of the camera data', tone: msTone(liveProfile.decision_frame_age_ms, 150, 300) },
-			{ label: 'Control loop rate', value: fmtHz(liveProfile.loop_hz), unit: 'Hz', hint: 'Target 100', tone: hzTone(liveProfile.loop_hz, 80, 50) },
-			{ label: 'GIL stall', value: fmtMs(liveProfile.gil_stall_ms), unit: 'ms', hint: 'Loop contention', tone: msTone(liveProfile.gil_stall_ms, 5, 15) }
+			{
+				label: 'Decisions a second',
+				value: fmtHz(liveProfile.decision_hz),
+				unit: 'Hz',
+				hint: 'Classification ticks',
+				tone: hzTone(liveProfile.decision_hz, 60, 30)
+			},
+			{
+				label: 'Decision data age',
+				value: fmtMs(liveProfile.decision_frame_age_ms),
+				unit: 'ms',
+				hint: 'Age of the camera data',
+				tone: msTone(liveProfile.decision_frame_age_ms, 150, 300)
+			},
+			{
+				label: 'Control loop rate',
+				value: fmtHz(liveProfile.loop_hz),
+				unit: 'Hz',
+				hint: 'Target 100',
+				tone: hzTone(liveProfile.loop_hz, 80, 50)
+			},
+			{
+				label: 'GIL stall',
+				value: fmtMs(liveProfile.gil_stall_ms),
+				unit: 'ms',
+				hint: 'Loop contention',
+				tone: msTone(liveProfile.gil_stall_ms, 5, 15)
+			}
 		])}
 		<div class="grid grid-cols-1 gap-3 border-t border-line p-(--pad-panel) md:grid-cols-3">
 			{@render spark('Decision data age (ms)', decisionAgeSeries, 'Over ' + RANGES[rangeIdx].label)}
@@ -305,7 +387,9 @@
 
 	<Panel title="Perception" description="Inference on each camera." flush>
 		{#if liveProfile.cameras.length === 0}
-			<p class="px-(--pad-panel) pb-4 text-sm text-ink-muted">No inference cameras are reporting yet.</p>
+			<p class="px-(--pad-panel) pb-4 text-sm text-ink-muted">
+				No inference cameras are reporting yet.
+			</p>
 		{:else}
 			<div class="divide-y divide-line">
 				{#each liveProfile.cameras as cam (cam.source_id)}
@@ -316,7 +400,12 @@
 								{@render reading('Rate', fmtHz(cam.infer_hz), 'Hz', hzTone(cam.infer_hz, 15, 8))}
 								{@render reading('Infer', fmtMs(cam.infer_ms), 'ms', msTone(cam.infer_ms, 40, 80))}
 								{@render reading('Cycle', fmtMs(cam.cycle_ms), 'ms')}
-								{@render reading('Frame age', fmtMs(cam.frame_age_ms), 'ms', msTone(cam.frame_age_ms, 80, 160))}
+								{@render reading(
+									'Frame age',
+									fmtMs(cam.frame_age_ms),
+									'ms',
+									msTone(cam.frame_age_ms, 80, 160)
+								)}
 							</span>
 						</div>
 						{@render line(rateSeries(`infer.${cam.source_id}`), 'mt-2 h-8')}
@@ -326,18 +415,108 @@
 		{/if}
 	</Panel>
 
+	<Panel
+		title="Cameras"
+		description="Frames a second each camera delivers and has decoded, and how long a decode takes."
+		flush
+	>
+		{#if cameraFrames.length === 0}
+			<p class="px-(--pad-panel) pb-4 text-sm text-ink-muted">No cameras are running yet.</p>
+		{:else}
+			<div class="overflow-x-auto">
+				<table class="data-table">
+					<thead>
+						<tr>
+							<th>Camera</th>
+							<th>Frame</th>
+							<th class="num">Captured</th>
+							<th class="num">Decoded</th>
+							<th>Over {RANGES[rangeIdx].label}</th>
+							<th class="num">Decode time</th>
+							<th class="num">Decodes</th>
+						</tr>
+					</thead>
+					<tbody>
+						{#each cameraFrames as c (c.camera)}
+							<tr>
+								<td>{CAMERA_LABELS[c.camera] ?? c.camera}</td>
+								<td>{c.size ? c.size.replace('x', '×') : '–'}</td>
+								<td class="num">
+									<span class={capturedInk(c.captured_fps)}> {fmtFps(c.captured_fps)}</span> fps
+								</td>
+								<td class="num">
+									{fmtFps(c.decoded_fps)} fps{#if c.ahead_dropped}{' '}
+										<span class="text-ink-muted">· {c.ahead_dropped.toLocaleString()} left</span>
+									{/if}
+								</td>
+								<td class="w-48">
+									{@render fpsLines(
+										rateSeries(`capture.${c.camera}`),
+										rateSeries(`decoded.${c.camera}`)
+									)}
+								</td>
+								<td class="num">{c.decode_ms == null ? '–' : `${c.decode_ms.toFixed(1)} ms`}</td>
+								<td class="num text-ink-muted">
+									{c.decodes.toLocaleString()}{#if c.failures}{' '}
+										· {c.failures} failed{/if}
+								</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			</div>
+			<div
+				class="flex flex-wrap items-center justify-between gap-2 border-t border-line px-2 py-1.5"
+			>
+				<Button size="sm" variant="ghost" onclick={resetCameraTiming}
+					>Start the averages again</Button
+				>
+				<span class="px-2 text-xs text-ink-muted">
+					The line is captured frames a second, the dashed one decoded, on a scale from 0 to 30 or
+					the peak. Decoded counts every decode, so it can top Captured when an old frame is read
+					again; "left" counts frames the decode-ahead threads were too busy to take.
+					<a class="underline" href="/settings/tuning/camera-decode">Camera decoding</a>
+				</span>
+			</div>
+		{/if}
+	</Panel>
+
 	<Panel title="Subsystem step cost" description="Each control tick." flush>
 		{@render stats([
-			{ label: 'Distribution', value: fmtMs(liveProfile.distribution_ms), unit: 'ms', tone: msTone(liveProfile.distribution_ms, 2, 6) },
-			{ label: 'Classification', value: fmtMs(liveProfile.classification_ms), unit: 'ms', tone: msTone(liveProfile.classification_ms, 2, 6) },
-			{ label: 'Feeder', value: fmtMs(liveProfile.feeder_ms), unit: 'ms', tone: msTone(liveProfile.feeder_ms, 2, 6) },
-			{ label: 'Controller step', value: fmtMs(liveProfile.controller_step_ms), unit: 'ms', tone: msTone(liveProfile.controller_step_ms, 4, 10) }
+			{
+				label: 'Distribution',
+				value: fmtMs(liveProfile.distribution_ms),
+				unit: 'ms',
+				tone: msTone(liveProfile.distribution_ms, 2, 6)
+			},
+			{
+				label: 'Classification',
+				value: fmtMs(liveProfile.classification_ms),
+				unit: 'ms',
+				tone: msTone(liveProfile.classification_ms, 2, 6)
+			},
+			{
+				label: 'Feeder',
+				value: fmtMs(liveProfile.feeder_ms),
+				unit: 'ms',
+				tone: msTone(liveProfile.feeder_ms, 2, 6)
+			},
+			{
+				label: 'Controller step',
+				value: fmtMs(liveProfile.controller_step_ms),
+				unit: 'ms',
+				tone: msTone(liveProfile.controller_step_ms, 4, 10)
+			}
 		])}
 	</Panel>
 
 	<Panel title="Throughput" flush>
 		{@render stats([
-			{ label: 'Pieces a minute (5 min)', value: fmtPpm(liveProfile.rolling_5min_ppm), unit: 'ppm' },
+			{
+				label: 'Pieces a minute (5 min)',
+				value: fmtPpm(liveProfile.rolling_5min_ppm),
+				unit: 'ppm'
+			},
 			{ label: 'Pieces a minute (average)', value: fmtPpm(liveProfile.overall_ppm), unit: 'ppm' },
 			{ label: 'Pieces seen', value: liveProfile.pieces_seen?.toString() ?? '–' },
 			{ label: 'Distributed', value: liveProfile.distributed?.toString() ?? '–' }
@@ -363,18 +542,58 @@
 			<div class="overflow-x-auto">
 				<table class="data-table">
 					<thead>
-						<tr><th>Metric</th><th class="num">{machineName} (now)</th><th class="num">{compareLabel}</th></tr>
+						<tr
+							><th>Metric</th><th class="num">{machineName} (now)</th><th class="num"
+								>{compareLabel}</th
+							></tr
+						>
 					</thead>
 					<tbody>
-						{@render cmp('Decisions a second', fmtHz(liveProfile.decision_hz), fmtHz(compareProfile.decision_hz))}
-						{@render cmp('Decision data age (ms)', fmtMs(liveProfile.decision_frame_age_ms), fmtMs(compareProfile.decision_frame_age_ms))}
-						{@render cmp('Control loop rate (Hz)', fmtHz(liveProfile.loop_hz), fmtHz(compareProfile.loop_hz))}
-						{@render cmp('GIL stall (ms)', fmtMs(liveProfile.gil_stall_ms), fmtMs(compareProfile.gil_stall_ms))}
-						{@render cmp('Controller step (ms)', fmtMs(liveProfile.controller_step_ms), fmtMs(compareProfile.controller_step_ms))}
-						{@render cmp('Distribution step (ms)', fmtMs(liveProfile.distribution_ms), fmtMs(compareProfile.distribution_ms))}
-						{@render cmp('Classification step (ms)', fmtMs(liveProfile.classification_ms), fmtMs(compareProfile.classification_ms))}
-						{@render cmp('Feeder step (ms)', fmtMs(liveProfile.feeder_ms), fmtMs(compareProfile.feeder_ms))}
-						{@render cmp('Pieces a minute (average)', fmtPpm(liveProfile.overall_ppm), fmtPpm(compareProfile.overall_ppm))}
+						{@render cmp(
+							'Decisions a second',
+							fmtHz(liveProfile.decision_hz),
+							fmtHz(compareProfile.decision_hz)
+						)}
+						{@render cmp(
+							'Decision data age (ms)',
+							fmtMs(liveProfile.decision_frame_age_ms),
+							fmtMs(compareProfile.decision_frame_age_ms)
+						)}
+						{@render cmp(
+							'Control loop rate (Hz)',
+							fmtHz(liveProfile.loop_hz),
+							fmtHz(compareProfile.loop_hz)
+						)}
+						{@render cmp(
+							'GIL stall (ms)',
+							fmtMs(liveProfile.gil_stall_ms),
+							fmtMs(compareProfile.gil_stall_ms)
+						)}
+						{@render cmp(
+							'Controller step (ms)',
+							fmtMs(liveProfile.controller_step_ms),
+							fmtMs(compareProfile.controller_step_ms)
+						)}
+						{@render cmp(
+							'Distribution step (ms)',
+							fmtMs(liveProfile.distribution_ms),
+							fmtMs(compareProfile.distribution_ms)
+						)}
+						{@render cmp(
+							'Classification step (ms)',
+							fmtMs(liveProfile.classification_ms),
+							fmtMs(compareProfile.classification_ms)
+						)}
+						{@render cmp(
+							'Feeder step (ms)',
+							fmtMs(liveProfile.feeder_ms),
+							fmtMs(compareProfile.feeder_ms)
+						)}
+						{@render cmp(
+							'Pieces a minute (average)',
+							fmtPpm(liveProfile.overall_ppm),
+							fmtPpm(compareProfile.overall_ppm)
+						)}
 						{#each unionCameras(liveProfile, compareProfile) as id (id)}
 							{@render cmp(
 								`Inference ${id} (Hz)`,
@@ -389,7 +608,9 @@
 	</Panel>
 </div>
 
-{#snippet stats(items: { label: string; value: string; unit?: string; hint?: string; tone?: Tone }[])}
+{#snippet stats(
+	items: { label: string; value: string; unit?: string; hint?: string; tone?: Tone }[]
+)}
 	<div class="grid grid-cols-2 gap-px bg-line md:grid-cols-4">
 		{#each items as item (item.label)}
 			<div class="bg-surface"><Stat {...item} /></div>
@@ -421,6 +642,35 @@
 			points={series.map((v, i) => `${i},${1 - v / peak}`).join(' ')}
 			fill="none"
 			stroke="var(--primary)"
+			stroke-width="1.5"
+			vector-effect="non-scaling-stroke"
+		/>
+	</svg>
+{/snippet}
+
+<!-- Captured (solid) and decoded (dashed) frames a second, on one scale from
+	0 to 30 fps or the peak, so a dip below the camera's rate shows. -->
+{#snippet fpsLines(captured: number[], decoded: number[])}
+	{@const peak = Math.max(30, ...captured, ...decoded)}
+	{@const n = Math.max(1, captured.length - 1, decoded.length - 1)}
+	<svg
+		viewBox="0 -0.05 {n} 1.1"
+		preserveAspectRatio="none"
+		class="block h-8 w-full min-w-32"
+		aria-hidden="true"
+	>
+		<polyline
+			points={decoded.map((v, i) => `${i},${1 - v / peak}`).join(' ')}
+			fill="none"
+			stroke="var(--series-2)"
+			stroke-width="1.5"
+			stroke-dasharray="3 2"
+			vector-effect="non-scaling-stroke"
+		/>
+		<polyline
+			points={captured.map((v, i) => `${i},${1 - v / peak}`).join(' ')}
+			fill="none"
+			stroke="var(--series-1)"
 			stroke-width="1.5"
 			vector-effect="non-scaling-stroke"
 		/>

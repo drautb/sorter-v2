@@ -735,58 +735,20 @@ def setDecodeOnDemand(enabled: bool) -> None:
     _decode_on_demand = bool(enabled)
 
 
-# camera_decode.hardware: decode the JPEGs on the RK3588's video unit
-# (vision/hw_jpeg.py), falling back to software per frame.
-_decode_hardware: Optional[bool] = None
-
-
-def decodeHardware() -> bool:
-    global _decode_hardware
-    if _decode_hardware is None:
-        try:
-            from toml_config import getCameraDecodeConfig
-
-            _decode_hardware = bool(getCameraDecodeConfig()["hardware"])
-        except Exception:
-            _decode_hardware = False
-    return _decode_hardware
-
-
-def setDecodeHardware(enabled: bool) -> None:
-    global _decode_hardware
-    from . import hw_jpeg
-
-    if enabled and not _decode_hardware:
-        hw_jpeg.reset()  # check again: something may have been installed
-    _decode_hardware = bool(enabled)
-
-
 def _decode_jpeg(
     buf: np.ndarray | bytes, size: Optional[tuple[int, int]] = None, camera: str = ""
 ) -> Optional[np.ndarray]:
-    """BGR for one camera JPEG: on the video unit when camera_decode.hardware
-    is on and it works, else with OpenCV. Both are timed (hw_jpeg keeps the
-    figures) so the Camera decoding page can compare them."""
-    from . import hw_jpeg
+    """BGR for one camera JPEG, with OpenCV, timed for Settings > Performance."""
+    from . import decode_timing
 
-    if decodeHardware():
-        data = buf if isinstance(buf, bytes) else np.ascontiguousarray(buf).reshape(-1).tobytes()
-        hw_size = size or _jpeg_size(data)
-        if hw_size is not None:
-            out = hw_jpeg.decode(data, hw_size, camera)
-            if out is not None:
-                return out
     arr = np.frombuffer(buf, dtype=np.uint8) if isinstance(buf, bytes) else buf
     t0 = time.perf_counter()
     bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if bgr is None:
-        hw_jpeg.recordDecode("software", camera, None)
+        decode_timing.recordDecode(camera, None)
     else:
-        hw_jpeg.recordDecode(
-            "software",
-            camera,
-            (time.perf_counter() - t0) * 1000.0,
-            size=(int(bgr.shape[1]), int(bgr.shape[0])),
+        decode_timing.recordDecode(
+            camera, (time.perf_counter() - t0) * 1000.0, (int(bgr.shape[1]), int(bgr.shape[0]))
         )
     return bgr
 
