@@ -503,14 +503,25 @@ def getCameraDecodeConfig() -> dict[str, Any]:
     config = machine_toml.read()
     section = config.get("camera_decode")
     section = section if isinstance(section, dict) else {}
+    # ``decode_ahead``: cameras (by role) whose frames are decoded as they
+    # arrive, on DECODE_AHEAD_THREADS threads of their own, so a reader gets a
+    # picture ready (on_demand only): for a 4K camera, whose decode takes
+    # longer than a frame lasts at 30 fps.
+    ahead = section.get("decode_ahead", [])
     return {
         "on_demand": bool(section.get("on_demand", False)),
         "hardware": bool(section.get("hardware", False)),
+        "decode_ahead": sorted({str(r) for r in ahead}) if isinstance(ahead, list) else [],
     }
 
 
 def setCameraDecodeConfig(updates: dict[str, Any]) -> dict[str, Any]:
-    valid = {k: bool(updates[k]) for k in ("on_demand", "hardware") if k in updates}
+    valid: dict[str, Any] = {k: bool(updates[k]) for k in ("on_demand", "hardware") if k in updates}
+    if "decode_ahead" in updates:
+        ahead = updates["decode_ahead"]
+        if not isinstance(ahead, list) or not all(isinstance(r, str) for r in ahead):
+            raise ValueError("decode_ahead must be a list of camera roles")
+        valid["decode_ahead"] = sorted(set(ahead))
     with machine_toml.edit() as config:
         existing = config.get("camera_decode")
         base = dict(existing) if isinstance(existing, dict) else {}

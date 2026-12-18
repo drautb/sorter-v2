@@ -4,6 +4,7 @@ import subprocess
 import queue
 import threading
 import time
+import weakref
 from collections import deque
 from typing import Any, Optional
 import platform
@@ -790,6 +791,79 @@ def _decode_jpeg(
     return bgr
 
 
+# camera_decode.decode_ahead: cameras whose on-demand frames are decoded as
+# they arrive, on threads of their own, so a reader finds the picture ready. A
+# 4K frame takes longer to decode (about 50 ms on an Orange Pi 5) than it lasts
+# at 30 fps (33 ms), so one reader decoding as it goes sees about 20 a second;
+# two threads keep up with all 30.
+DECODE_AHEAD_THREADS = 2
+_decode_ahead: Optional[frozenset[str]] = None
+
+
+def decodeAhead() -> frozenset[str]:
+    global _decode_ahead
+    if _decode_ahead is None:
+        try:
+            from toml_config import getCameraDecodeConfig
+
+            _decode_ahead = frozenset(getCameraDecodeConfig()["decode_ahead"])
+        except Exception:
+            _decode_ahead = frozenset()
+    return _decode_ahead
+
+
+def setDecodeAhead(cameras: list[str]) -> None:
+    global _decode_ahead
+    _decode_ahead = frozenset(cameras)
+
+
+class _DecodeAhead:
+    """A camera's decode-ahead threads: each new frame is queued, and a thread
+    decodes it unless it is already old (retired) by then. The queue holds two
+    frames a thread; a frame that finds it full is left to whoever reads it."""
+
+    def __init__(self, camera: str, threads: int = DECODE_AHEAD_THREADS) -> None:
+        self.dropped = 0
+        self._queue: "queue.Queue[LazyCameraFrame]" = queue.Queue(maxsize=2 * threads)
+        for n in range(threads):
+            threading.Thread(
+                target=self._run, daemon=True, name=f"decode-ahead-{camera}-{n}"
+            ).start()
+
+    def offer(self, frame: LazyCameraFrame) -> None:
+        try:
+            self._queue.put_nowait(frame)
+        except queue.Full:
+            self.dropped += 1
+
+    def _run(self) -> None:
+        while True:
+            frame = self._queue.get()
+            if frame.retired:
+                continue
+            try:
+                _ = frame.raw
+            except Exception:
+                log.exception("decode ahead failed")
+
+
+# Every capture thread made, for the camera decoding page's frame rates.
+_capture_threads: "weakref.WeakSet[CaptureThread]" = weakref.WeakSet()
+
+
+def captureCounts() -> dict[str, dict[str, int]]:
+    """Per camera: frames captured since it started, and frames its
+    decode-ahead threads had to leave because they were busy."""
+    out: dict[str, dict[str, int]] = {}
+    for capture in list(_capture_threads):
+        ahead = capture._decode_ahead
+        out[capture.name] = {
+            "captured": capture.frames_captured,
+            "ahead_dropped": ahead.dropped if ahead is not None else 0,
+        }
+    return out
+
+
 _SOF_MARKERS = frozenset({0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF})
 
 
@@ -914,6 +988,8 @@ class CaptureThread:
         self._ring_buffer: deque[CameraFrame] = deque(maxlen=90)
         # On-demand frames still allowed to keep their decoded picture.
         self._keep_decoded: deque[LazyCameraFrame] = deque()
+        # Started the first time this camera is set to decode ahead.
+        self._decode_ahead: Optional[_DecodeAhead] = None
         self._picture_settings = clampCameraPictureSettings(config.picture_settings)
         self._device_settings = parseCameraDeviceSettingsForCapture(config.device_settings)
         self._picture_settings_lock = threading.Lock()
@@ -928,6 +1004,7 @@ class CaptureThread:
         # Frames captured since start, for the measured frame rate
         # (fleet_telemetry reads it twice and divides).
         self.frames_captured = 0
+        _capture_threads.add(self)
 
     def subscribe_raw(self, maxsize: int = 8) -> RawFrameSubscription:
         """Start receiving ``(jpeg_bytes, timestamp, seq)`` for every captured
@@ -1384,6 +1461,10 @@ class CaptureThread:
                     self._keep_decoded.append(camera_frame)
                     if len(self._keep_decoded) > ON_DEMAND_KEEP_DECODED:
                         self._keep_decoded.popleft().forget()
+                    if self.name in decodeAhead():
+                        if self._decode_ahead is None:
+                            self._decode_ahead = _DecodeAhead(self.name)
+                        self._decode_ahead.offer(camera_frame)
                 else:
                     geom_frame = apply_picture_settings(frame, picture_settings)
                     camera_frame = CameraFrame(

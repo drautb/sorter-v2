@@ -236,6 +236,43 @@ def set_link_matching(body: dict[str, Any]) -> dict[str, Any]:
     return {"config": updated}
 
 
+# The last reading of each camera's counters, so each GET can say how many
+# frames a second were captured and decoded since the one before.
+_last_counts: dict[str, tuple[float, int, int]] = {}
+
+
+def _cameraRates(timing: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    import time
+
+    from vision.camera import captureCounts
+
+    now = time.monotonic()
+    decoded = {
+        c["camera"]: c["software"]["count"] + c["hardware"]["count"]
+        for c in timing["cameras"]
+    }
+    rates: dict[str, dict[str, Any]] = {}
+    for name, counts in captureCounts().items():
+        captured, done = counts["captured"], decoded.get(name, 0)
+        captured_fps = decoded_fps = None
+        last = _last_counts.get(name)
+        if last is not None and now - last[0] >= 0.5:
+            seconds = now - last[0]
+            # A counter going backwards means it was reset: no rate this time.
+            if captured >= last[1]:
+                captured_fps = round((captured - last[1]) / seconds, 1)
+            if done >= last[2]:
+                decoded_fps = round((done - last[2]) / seconds, 1)
+        if last is None or now - last[0] >= 0.5:
+            _last_counts[name] = (now, captured, done)
+        rates[name] = {
+            "captured_fps": captured_fps,
+            "decoded_fps": decoded_fps,
+            "ahead_dropped": counts["ahead_dropped"],
+        }
+    return rates
+
+
 @router.get("/api/tuning/camera-decode")
 def get_camera_decode() -> dict[str, Any]:
     # The settings, whether the hardware path can run here (checked the first
@@ -245,10 +282,12 @@ def get_camera_decode() -> dict[str, Any]:
     config = getCameraDecodeConfig()
     if config["hardware"]:
         hw_jpeg.available()
+    timing = hw_jpeg.timingReport()
     return {
         "config": config,
         "hardware": hw_jpeg.status(),
-        "timing": hw_jpeg.timingReport(),
+        "timing": timing,
+        "rates": _cameraRates(timing),
     }
 
 
@@ -264,7 +303,7 @@ def reset_camera_decode_timing() -> dict[str, Any]:
 @router.post("/api/tuning/camera-decode")
 def set_camera_decode(body: dict[str, Any]) -> dict[str, Any]:
     # Takes effect on the next frame each camera reads: no restart.
-    from vision.camera import setDecodeHardware, setDecodeOnDemand
+    from vision.camera import setDecodeAhead, setDecodeHardware, setDecodeOnDemand
 
     try:
         updated = setCameraDecodeConfig(body)
@@ -272,4 +311,5 @@ def set_camera_decode(body: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc))
     setDecodeOnDemand(updated["on_demand"])
     setDecodeHardware(updated["hardware"])
+    setDecodeAhead(updated["decode_ahead"])
     return get_camera_decode()

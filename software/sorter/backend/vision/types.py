@@ -35,7 +35,8 @@ class LazyCameraFrame(CameraFrame):
     something reads ``raw`` (camera_decode.on_demand). The decode runs once
     and is kept until ``forget()``, which the capture loop calls when the
     frame is a few frames old, so the ring buffer holds JPEGs, not pictures;
-    reading ``raw`` after that decodes again."""
+    reading ``raw`` after that decodes again, each time, without keeping the
+    picture (a late reader cannot fill the ring buffer with pictures)."""
 
     def __init__(
         self,
@@ -47,6 +48,7 @@ class LazyCameraFrame(CameraFrame):
     ) -> None:
         self._decode = decode
         self._raw: Optional[np.ndarray] = None
+        self._retired = False
         self._lock = threading.Lock()
         self.annotated = None
         self.results = []
@@ -63,8 +65,11 @@ class LazyCameraFrame(CameraFrame):
         if raw is not None:
             return raw
         with self._lock:
-            if self._raw is None:
-                self._raw = self._decode()
+            if self._raw is not None:
+                return self._raw
+            if self._retired:
+                return self._decode()
+            self._raw = self._decode()
             return self._raw
 
     @raw.setter
@@ -75,5 +80,10 @@ class LazyCameraFrame(CameraFrame):
     def decoded(self) -> bool:
         return self._raw is not None
 
+    @property
+    def retired(self) -> bool:
+        return self._retired
+
     def forget(self) -> None:
+        self._retired = True
         self._raw = None
