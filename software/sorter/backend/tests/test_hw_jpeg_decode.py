@@ -55,24 +55,35 @@ def test_unavailable_says_why_and_software_decodes() -> None:
 
 
 class _FakeDecoder:
-    def __init__(self, fail: bool = False) -> None:
+    def __init__(self, fail: bool = False, size=None, wrong_size: bool = False) -> None:
         self.fail = fail
+        self.size = size
+        self.wrong_size = wrong_size
         self.closed = False
 
     def decode(self, jpeg: bytes, size):
         if self.fail:
             raise RuntimeError("driver busy")
-        out = np.zeros((size[1], size[0], 3), dtype=np.uint8) + 7
+        assert self.size is None or size == self.size  # never changes size
+        h, w = (size[1] + 16, size[0]) if self.wrong_size else (size[1], size[0])
+        out = np.zeros((h, w, 3), dtype=np.uint8) + 7
         return out, "BGR via RGA", {"decode": 4.0, "copy": 6.0}
 
     def close(self) -> None:
         self.closed = True
 
 
-def _pretendAvailable(monkeypatch, fail: bool = False) -> None:
+def _pretendAvailable(monkeypatch, fail: bool = False, wrong_size: bool = False) -> list:
+    made: list = []
+
+    def new(size=hw_jpeg._TEST_SIZE):
+        made.append(_FakeDecoder(fail, size, wrong_size))
+        return made[-1]
+
     monkeypatch.setattr(hw_jpeg, "_available", True)
     monkeypatch.setattr(hw_jpeg, "_reason", "mppjpegdec")
-    monkeypatch.setattr(hw_jpeg, "_newDecoder", lambda: _FakeDecoder(fail))
+    monkeypatch.setattr(hw_jpeg, "_newDecoder", new)
+    return made
 
 
 def test_hardware_output_is_used_and_timed(monkeypatch) -> None:
@@ -87,7 +98,7 @@ def test_hardware_output_is_used_and_timed(monkeypatch) -> None:
     assert cam["camera"] == "classification_channel" and cam["size"] == "64x48"
     stages = cam["hardware"]["stages_ms"]
     assert stages["decode"] == 4.0 and stages["copy"] == 6.0 and stages["wait"] >= 0
-    assert hw_jpeg._created == 1 and hw_jpeg._pool.qsize() == 1  # handed back
+    assert hw_jpeg._created == 1 and hw_jpeg._pools[(64, 48)].qsize() == 1  # handed back
 
 
 def test_failures_fall_back_and_then_stand_down(monkeypatch) -> None:
@@ -120,3 +131,27 @@ def test_software_decodes_are_kept_per_camera() -> None:
         "hardware": hw_jpeg.hardware_timing.asDict(),
         "cameras": [],
     }
+
+
+def test_a_picture_of_the_wrong_size_is_not_used(monkeypatch) -> None:
+    _pretendAvailable(monkeypatch, wrong_size=True)
+    camera.setDecodeHardware(True)
+    hw_jpeg._available = True
+    out = camera._decode_jpeg(_jpeg(), camera="c_channel_2")
+    assert out.shape == (48, 64, 3)  # the software decode, not the bad one
+    assert hw_jpeg.hardware_timing.failures == 1 and hw_jpeg._created == 0
+
+
+def test_decoders_are_kept_per_frame_size(monkeypatch) -> None:
+    made = _pretendAvailable(monkeypatch)
+    camera.setDecodeHardware(True)
+    hw_jpeg._available = True
+    small, big = _jpeg(), _jpeg(128, 96)
+    for _ in range(3):
+        assert camera._decode_jpeg(small).shape == (48, 64, 3)
+        assert camera._decode_jpeg(big).shape == (96, 128, 3)
+    assert [d.size for d in made] == [(64, 48), (128, 96)]  # one each, never switched
+    # At the limit, a new size takes the place of an idle decoder of another.
+    monkeypatch.setattr(hw_jpeg, "MAX_DECODERS", 2)
+    assert camera._decode_jpeg(_jpeg(32, 24)).shape == (24, 32, 3)
+    assert hw_jpeg._created == 2 and sum(d.closed for d in made) == 1
