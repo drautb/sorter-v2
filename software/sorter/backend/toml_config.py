@@ -495,11 +495,9 @@ def setLinkMatchingConfig(updates: dict[str, Any]) -> dict[str, Any]:
 
 
 def getCameraDecodeConfig() -> dict[str, Any]:
-    # Both off by default. ``on_demand``: a camera's MJPEG frame is decoded
+    # Off by default. ``on_demand``: a camera's MJPEG frame is decoded
     # the first time something reads it, not as it arrives, so a frame nobody
     # looks at costs no decode and the ring buffer holds JPEGs, not pictures.
-    # ``hardware``: decode them on the RK3588's video unit (vision/hw_jpeg.py),
-    # falling back to software per frame; needs install-hw-decode.sh.
     config = machine_toml.read()
     section = config.get("camera_decode")
     section = section if isinstance(section, dict) else {}
@@ -510,13 +508,12 @@ def getCameraDecodeConfig() -> dict[str, Any]:
     ahead = section.get("decode_ahead", [])
     return {
         "on_demand": bool(section.get("on_demand", False)),
-        "hardware": bool(section.get("hardware", False)),
         "decode_ahead": sorted({str(r) for r in ahead}) if isinstance(ahead, list) else [],
     }
 
 
 def setCameraDecodeConfig(updates: dict[str, Any]) -> dict[str, Any]:
-    valid: dict[str, Any] = {k: bool(updates[k]) for k in ("on_demand", "hardware") if k in updates}
+    valid: dict[str, Any] = {k: bool(updates[k]) for k in ("on_demand",) if k in updates}
     if "decode_ahead" in updates:
         ahead = updates["decode_ahead"]
         if not isinstance(ahead, list) or not all(isinstance(r, str) for r in ahead):
@@ -526,5 +523,6 @@ def setCameraDecodeConfig(updates: dict[str, Any]) -> dict[str, Any]:
         existing = config.get("camera_decode")
         base = dict(existing) if isinstance(existing, dict) else {}
         base.update(valid)
+        base.pop("hardware", None)  # the video unit decode, since removed
         config["camera_decode"] = base
     return getCameraDecodeConfig()

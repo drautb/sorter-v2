@@ -117,9 +117,22 @@ def record(snapshot: dict[str, Any], captured_at: float) -> None:
         return
     _last_recorded_updated_at = updated_at
     try:
-        _history.append(extractRow(snapshot, captured_at))
+        row = extractRow(snapshot, captured_at)
+        row["counts"].update(_cameraCounts())
+        _history.append(row)
     except Exception:
         pass
+
+
+def _cameraCounts() -> dict[str, int]:
+    """Each camera's frames captured and decoded so far, as ``capture.<camera>``
+    and ``decoded.<camera>``, for the Cameras panel's rates over time."""
+    from vision.camera import captureCounts
+    from vision.decode_timing import decodeCounts
+
+    out = {f"capture.{name}": c["captured"] for name, c in captureCounts().items()}
+    out.update({f"decoded.{name}": n for name, n in decodeCounts().items()})
+    return out
 
 
 def window(window_s: float, now: float) -> list[dict[str, Any]]:

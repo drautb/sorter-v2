@@ -64,8 +64,6 @@ coverage.xml
 # Environments
 .env
 .venv
-# PyGObject for the experimental hardware JPEG decode (scripts/install-hw-decode.sh)
-.hw_decode_site/
 env/
 venv/
 ENV/
