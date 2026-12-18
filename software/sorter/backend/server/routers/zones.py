@@ -7,7 +7,7 @@ from typing import Any, Dict
 from fastapi import APIRouter, HTTPException
 
 from server import shared_state
-from zones import watch
+from zones import align, watch
 from zones.finder import defaultZones, findInChild
 from zones.model import CAMERA_ROLE, CHANNELS, fromDict, toDict
 from zones.store import loadZones, revision, saveChannel
@@ -42,6 +42,8 @@ def getZones() -> Dict[str, Any]:
     return {
         "revision": revision(),
         "channels": {str(ch): toDict(zones[ch]) if ch in zones else None for ch in CHANNELS},
+        # Whether each channel has a picture kept for Re-align.
+        "references": {str(ch): align.referencePath(ch).is_file() for ch in CHANNELS},
     }
 
 
@@ -54,6 +56,12 @@ def putZones(channel: int, body: Dict[str, Any]) -> Dict[str, Any]:
             detail="Zones need frame, center, inner_radius, outer_radius, and drop and exit with start and end.",
         )
     saved = saveChannel(zones)[channel]
+    # The zones line up with the picture now (someone just saved them): keep
+    # it, so Re-align can follow the camera if it moves.
+    try:
+        align.saveReference(channel, _cameraFrames(channel))
+    except Exception:
+        pass
     return {"revision": revision(), "zones": toDict(saved)}
 
 
@@ -76,6 +84,47 @@ def findChannelZones(channel: int) -> Dict[str, Any]:
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"The zones could not be found: {exc}")
     return {"zones": toDict(found.zones), "report": found.report()}
+
+
+@router.post("/api/zones/{channel}/realign")
+def realignChannelZones(channel: int) -> Dict[str, Any]:
+    """The saved zones moved to follow the camera (experimental): how its
+    picture has shifted and turned since they were saved, measured where
+    nothing moves, applied to them as they are. Not saved: the editor shows
+    them and the person saves them."""
+    _channel(channel)
+    current = loadZones().get(channel)
+    if current is None:
+        raise HTTPException(status_code=404, detail="This channel has no saved zones to re-align.")
+    frames = _cameraFrames(channel)
+    try:
+        zones, movement = align.realign(current, frames)
+    except LookupError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"The zones could not be re-aligned: {exc}")
+    return {
+        "zones": toDict(zones),
+        "movement": {
+            "dx": round(movement.dx, 2),
+            "dy": round(movement.dy, 2),
+            "turn_deg": round(movement.turn_deg, 3),
+            "agreement": round(movement.agreement, 3),
+            "still": movement.still,
+        },
+    }
+
+
+@router.post("/api/zones/{channel}/reference")
+def keepZonesReference(channel: int) -> Dict[str, Any]:
+    """Keep the camera's picture now as the one the saved zones line up with,
+    for zones saved before Re-align kept one."""
+    frames = _cameraFrames(_channel(channel))
+    try:
+        align.saveReference(channel, frames)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"The picture could not be kept: {exc}")
+    return {"reference": True}
 
 
 @router.get("/api/zones/watch")

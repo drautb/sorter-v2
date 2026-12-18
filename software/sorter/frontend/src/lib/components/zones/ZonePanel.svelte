@@ -7,6 +7,7 @@
 -->
 <script lang="ts">
 	import Check from '@lucide/svelte/icons/check';
+	import LocateFixed from '@lucide/svelte/icons/locate-fixed';
 	import Pencil from '@lucide/svelte/icons/pencil';
 	import ScanSearch from '@lucide/svelte/icons/scan-search';
 	import X from '@lucide/svelte/icons/x';
@@ -33,6 +34,7 @@
 		editing = false,
 		dirty = false,
 		finding = false,
+		realigning = false,
 		saving = false,
 		selected = null,
 		note = '',
@@ -40,6 +42,8 @@
 		onchange,
 		onselect,
 		onfind,
+		onrealign,
+		onkeepreference,
 		onedit,
 		oncancel,
 		onsave
@@ -48,6 +52,7 @@
 		editing?: boolean;
 		dirty?: boolean;
 		finding?: boolean;
+		realigning?: boolean;
 		saving?: boolean;
 		selected?: Part | null;
 		// What Find found, or went wrong, in a sentence.
@@ -57,6 +62,10 @@
 		onchange: (zones: ChannelZones) => void;
 		onselect?: (part: Part | null) => void;
 		onfind: () => void;
+		// Move the saved zones to follow the camera (experimental).
+		onrealign?: () => void;
+		// Shown with the note when Re-align has no reference picture yet.
+		onkeepreference?: () => void;
 		onedit: () => void;
 		oncancel: () => void;
 		onsave: () => void;
@@ -64,14 +73,24 @@
 
 	const ROWS: { part: Part; name: string; help: string; color?: string }[] = [
 		{ part: 'ring', name: 'Ring', help: 'The band pieces ride, at the rim.' },
-		{ part: 'drop', name: 'Drop', help: 'Where pieces land from the channel before.', color: 'rgb(0 128 255)' },
+		{
+			part: 'drop',
+			name: 'Drop',
+			help: 'Where pieces land from the channel before.',
+			color: 'rgb(0 128 255)'
+		},
 		{
 			part: 'precise',
 			name: 'Precise',
 			help: 'The sliver before the exit, where pieces are let off one at a time.',
 			color: 'rgb(255 0 255)'
 		},
-		{ part: 'exit', name: 'Exit', help: 'Where pieces leave, along the rim at the opening.', color: 'rgb(255 64 0)' }
+		{
+			part: 'exit',
+			name: 'Exit',
+			help: 'Where pieces leave, along the rim at the opening.',
+			color: 'rgb(255 64 0)'
+		}
 	];
 
 	const SOURCE: Record<Source, string> = {
@@ -107,10 +126,22 @@
 
 <Panel title="Zones" flush>
 	{#snippet actions()}
-		<Button icon={ScanSearch} loading={finding} disabled={saving} onclick={onfind}>Find</Button>
+		{#if onrealign}
+			<Button
+				icon={LocateFixed}
+				loading={realigning}
+				disabled={saving || finding}
+				onclick={onrealign}>Re-align</Button
+			>
+		{/if}
+		<Button icon={ScanSearch} loading={finding} disabled={saving || realigning} onclick={onfind}
+			>Find</Button
+		>
 		{#if editing}
 			<Button variant="ghost" icon={X} onclick={oncancel}>Cancel</Button>
-			<Button variant="primary" icon={Check} loading={saving} disabled={!dirty} onclick={onsave}>Save</Button>
+			<Button variant="primary" icon={Check} loading={saving} disabled={!dirty} onclick={onsave}
+				>Save</Button
+			>
 		{:else}
 			<Button icon={Pencil} onclick={onedit}>Edit</Button>
 		{/if}
@@ -118,6 +149,11 @@
 
 	{#if note}
 		<p class="px-(--pad-panel) pb-3 text-sm text-ink-muted">{note}</p>
+	{/if}
+	{#if onkeepreference}
+		<div class="px-(--pad-panel) pb-3">
+			<Button size="sm" onclick={onkeepreference}>They line up now: keep this picture</Button>
+		</div>
 	{/if}
 
 	{#if zones}
@@ -179,7 +215,8 @@
 
 	{#snippet footer()}
 		<p class="mr-auto text-sm text-ink-muted">
-			{watch || 'The zones change only when someone saves them. Lock a part to keep Find from moving it.'}
+			{watch ||
+				'The zones change only when someone saves them. Lock a part to keep Find from moving it.'}
 		</p>
 	{/snippet}
 </Panel>

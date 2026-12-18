@@ -22,6 +22,16 @@ export type PieceWatch = {
 	>;
 };
 
+// An answer that was not OK: its detail, and its status for the callers that care.
+export class ZonesError extends Error {
+	constructor(
+		message: string,
+		readonly status: number
+	) {
+		super(message);
+	}
+}
+
 async function json<T>(res: Response): Promise<T> {
 	if (!res.ok) {
 		let detail = `${res.status}`;
@@ -31,7 +41,7 @@ async function json<T>(res: Response): Promise<T> {
 		} catch {
 			// The status is all there is.
 		}
-		throw new Error(detail);
+		throw new ZonesError(detail, res.status);
 	}
 	return (await res.json()) as T;
 }
@@ -54,7 +64,9 @@ export async function saveZones(zones: ChannelZones): Promise<ChannelZones> {
 	return body.zones;
 }
 
-export async function findZones(channel: number): Promise<{ zones: ChannelZones; report: FindReport }> {
+export async function findZones(
+	channel: number
+): Promise<{ zones: ChannelZones; report: FindReport }> {
 	return json(await fetch(`${getBackendHttpBase()}/api/zones/${channel}/find`, { method: 'POST' }));
 }
 
@@ -67,4 +79,30 @@ export async function defaultZones(channel: number): Promise<ChannelZones> {
 
 export async function loadPieceWatch(): Promise<PieceWatch> {
 	return json(await fetch(`${getBackendHttpBase()}/api/zones/watch`, { cache: 'no-store' }));
+}
+
+// How the camera's picture moved since the zones were saved (backend/zones/align.py).
+export type Movement = {
+	dx: number;
+	dy: number;
+	turn_deg: number;
+	agreement: number;
+	still: boolean;
+};
+
+// The saved zones moved to follow the camera; not saved. A ZonesError with
+// status 409 means there is no reference picture yet.
+export async function realignZones(
+	channel: number
+): Promise<{ zones: ChannelZones; movement: Movement }> {
+	return json(
+		await fetch(`${getBackendHttpBase()}/api/zones/${channel}/realign`, { method: 'POST' })
+	);
+}
+
+// Keep the camera's picture now as the one the saved zones line up with.
+export async function keepZonesReference(channel: number): Promise<void> {
+	await json(
+		await fetch(`${getBackendHttpBase()}/api/zones/${channel}/reference`, { method: 'POST' })
+	);
 }
