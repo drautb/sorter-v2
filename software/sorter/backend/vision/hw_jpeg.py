@@ -158,7 +158,11 @@ _gst: Optional[tuple[Any, Any, Any]] = None  # (Gst, GstApp, GstVideo)
 _available: Optional[bool] = None
 _reason = "not checked yet"
 _mode: Optional[str] = None  # "BGR via RGA" or "NV12, converted on the CPU"
-_pool: "queue.Queue[_Decoder]" = queue.Queue()
+# Idle decoders, by the frame size each was made for. A decoder never changes
+# size: switching one between a 720p and a 4K camera made mppjpegdec
+# reallocate its buffers ("mpp_buffer: check buffer found NULL pointer") and
+# could hand back a picture of the old size.
+_pools: dict[tuple[int, int], "queue.Queue[_Decoder]"] = {}
 _created = 0
 _create_lock = threading.Lock()
 _consecutive_failures = 0
@@ -184,8 +188,8 @@ def _importGst() -> tuple[Any, Any, Any]:
 _TEST_SIZE = (1280, 720)
 
 
-def _testJpeg() -> tuple[bytes, tuple[int, int]]:
-    w, h = _TEST_SIZE
+def _testJpeg(size: tuple[int, int] = _TEST_SIZE) -> tuple[bytes, tuple[int, int]]:
+    w, h = size
     img = np.zeros((h, w, 3), dtype=np.uint8)
     img[: h // 2, : w // 2] = (255, 0, 0)
     ok, buf = cv2.imencode(".jpg", img)
@@ -273,11 +277,13 @@ def _toBgr(
     raise RuntimeError(f"the decoder gave {fmt}, which this does not read")
 
 
-def _newDecoder() -> "_Decoder":
-    """A working decoder, BGR from the RGA if this mppjpegdec offers it."""
+def _newDecoder(size: tuple[int, int] = _TEST_SIZE) -> "_Decoder":
+    """A working decoder for frames of ``size``, BGR from the RGA if this
+    mppjpegdec offers it. It is tried on a frame of that size, so it never
+    has to change size afterwards."""
     global _mode
     assert _gst is not None
-    jpeg, size = _testJpeg()
+    jpeg, size = _testJpeg(size)
     last: Optional[Exception] = None
     with _create_lock:
         for attempt in range(_CREATE_ATTEMPTS):
@@ -321,7 +327,7 @@ def available() -> bool:
             _available, _reason = False, "the Rockchip MPP GStreamer plugin (mppjpegdec) is not installed"
             return False
         try:
-            _pool.put(_newDecoder())
+            _pool(_TEST_SIZE).put(_newDecoder())
             _created = 1
         except Exception as exc:
             _available, _reason = False, str(exc)
@@ -336,11 +342,13 @@ def reset() -> None:
     on again tries afresh."""
     global _available, _reason, _created, _consecutive_failures
     with _lock:
-        while True:
-            try:
-                _pool.get_nowait().close()
-            except queue.Empty:
-                break
+        for pool in _pools.values():
+            while True:
+                try:
+                    pool.get_nowait().close()
+                except queue.Empty:
+                    break
+        _pools.clear()
         _available, _reason, _created, _consecutive_failures = None, "not checked yet", 0, 0
 
 
@@ -354,25 +362,50 @@ def status() -> dict[str, Any]:
     }
 
 
-def _acquire() -> Optional[_Decoder]:
+def _pool(size: tuple[int, int]) -> "queue.Queue[_Decoder]":
+    with _lock:
+        return _pools.setdefault(size, queue.Queue())
+
+
+def _idleOtherSize(size: tuple[int, int]) -> Optional[_Decoder]:
+    with _lock:
+        others = [q for s, q in _pools.items() if s != size]
+    for q in others:
+        try:
+            return q.get_nowait()
+        except queue.Empty:
+            continue
+    return None
+
+
+def _acquire(size: tuple[int, int]) -> Optional[_Decoder]:
+    """A decoder made for ``size``: an idle one, a new one while there are
+    fewer than MAX_DECODERS, or one made in place of an idle decoder of
+    another size. None if all are busy for a second."""
     global _created
+    pool = _pool(size)
     try:
-        return _pool.get_nowait()
+        return pool.get_nowait()
     except queue.Empty:
         pass
     with _lock:
         make = _created < MAX_DECODERS
         if make:
             _created += 1
+    if not make:
+        spare = _idleOtherSize(size)
+        if spare is not None:
+            spare.close()  # its place goes to one of this size
+            make = True
     if make:
         try:
-            return _newDecoder()
+            return _newDecoder(size)
         except Exception:
             with _lock:
                 _created -= 1
             raise
     try:
-        return _pool.get(timeout=1.0)
+        return pool.get(timeout=1.0)
     except queue.Empty:
         return None
 
@@ -387,11 +420,13 @@ def decode(jpeg: bytes, size: tuple[int, int], camera: str = "") -> Optional[np.
     t0 = time.perf_counter()
     decoder: Optional[_Decoder] = None
     try:
-        decoder = _acquire()
+        decoder = _acquire(size)
         if decoder is None:
             return None  # every decoder busy: software takes this one
         waited = (time.perf_counter() - t0) * 1000.0
         out, _, stages = decoder.decode(jpeg, size)
+        if out.shape != (size[1], size[0], 3):
+            raise RuntimeError(f"a {size[0]}x{size[1]} frame came back {out.shape}")
     except Exception as exc:
         recordDecode("hardware", camera, None)
         _consecutive_failures += 1
@@ -410,7 +445,7 @@ def decode(jpeg: bytes, size: tuple[int, int], camera: str = "") -> Optional[np.
         return None
     finally:
         if decoder is not None:
-            _pool.put(decoder)
+            _pool(size).put(decoder)
     _consecutive_failures = 0
     recordDecode(
         "hardware",
