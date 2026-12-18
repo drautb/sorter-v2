@@ -76,7 +76,7 @@ class _FakeDecoder:
 def _pretendAvailable(monkeypatch, fail: bool = False, wrong_size: bool = False) -> list:
     made: list = []
 
-    def new(size=hw_jpeg._TEST_SIZE):
+    def new(size=hw_jpeg._TEST_SIZE, attempts=1):
         made.append(_FakeDecoder(fail, size, wrong_size))
         return made[-1]
 
@@ -155,3 +155,20 @@ def test_decoders_are_kept_per_frame_size(monkeypatch) -> None:
     monkeypatch.setattr(hw_jpeg, "MAX_DECODERS", 2)
     assert camera._decode_jpeg(_jpeg(32, 24)).shape == (24, 32, 3)
     assert hw_jpeg._created == 2 and sum(d.closed for d in made) == 1
+
+
+def test_a_busy_size_does_not_take_another_sizes_decoder(monkeypatch) -> None:
+    # Closing and remaking decoders whenever one size's were busy stalled
+    # every camera; a busy size's frame goes to the CPU instead.
+    made = _pretendAvailable(monkeypatch)
+    camera.setDecodeHardware(True)
+    hw_jpeg._available = True
+    monkeypatch.setattr(hw_jpeg, "MAX_DECODERS", 2)
+    camera._decode_jpeg(_jpeg())
+    camera._decode_jpeg(_jpeg(128, 96))
+    busy = hw_jpeg._acquire((64, 48))
+    assert busy is not None
+    assert hw_jpeg._acquire((64, 48)) is None  # at once, no wait
+    assert len(made) == 2 and not any(d.closed for d in made)
+    hw_jpeg._pool((64, 48)).put(busy)
+    assert camera._decode_jpeg(_jpeg()).shape == (48, 64, 3)
