@@ -28,7 +28,11 @@
 		mode: string | null;
 		decoders: number;
 	};
+	// Frames a second over the last few seconds, per camera.
+	type Rate = { captured_fps: number | null; decoded_fps: number | null; ahead_dropped: number };
 	let onDemand = $state(false);
+	let decodeAhead = $state<string[]>([]);
+	let rates = $state<Record<string, Rate>>({});
 	let hardware = $state(false);
 	let hwStatus = $state<HardwareStatus | null>(null);
 	let timing = $state<TimingReport | null>(null);
@@ -37,13 +41,16 @@
 	let error = $state<string | null>(null);
 
 	type Reply = {
-		config?: { on_demand?: boolean; hardware?: boolean };
+		config?: { on_demand?: boolean; hardware?: boolean; decode_ahead?: string[] };
 		hardware?: HardwareStatus;
 		timing?: TimingReport;
+		rates?: Record<string, Rate>;
 	};
 	function apply(data: Reply) {
 		onDemand = Boolean(data.config?.on_demand);
 		hardware = Boolean(data.config?.hardware);
+		decodeAhead = data.config?.decode_ahead ?? [];
+		rates = data.rates ?? {};
 		hwStatus = data.hardware ?? null;
 		timing = data.timing ?? null;
 	}
@@ -55,21 +62,33 @@
 		carousel: 'C4',
 		classification_channel: 'C4 · classification'
 	};
+	const EMPTY: Timing = { frames: 0, average_ms: null, failures: 0, stages_ms: {} };
+	// Every camera that is capturing or has decoded something.
+	const cameras = $derived(
+		[...new Set([...Object.keys(rates), ...(timing?.cameras ?? []).map((c) => c.camera)])].sort(
+			(a, b) => (CAMERA_NAMES[a] ?? a).localeCompare(CAMERA_NAMES[b] ?? b)
+		)
+	);
 	const timingRows = $derived(
 		timing
 			? [
-					...timing.cameras.map((c) => ({
-						key: c.camera,
-						name: CAMERA_NAMES[c.camera] ?? c.camera,
-						size: c.size ? c.size.replace('x', '×') : '–',
-						software: c.software,
-						hardware: c.hardware,
-						total: false
-					})),
+					...cameras.map((name) => {
+						const c = timing!.cameras.find((t) => t.camera === name);
+						return {
+							key: name,
+							name: CAMERA_NAMES[name] ?? name,
+							size: c?.size ? c.size.replace('x', '×') : '–',
+							rate: rates[name] ?? null,
+							software: c?.software ?? EMPTY,
+							hardware: c?.hardware ?? EMPTY,
+							total: false
+						};
+					}),
 					{
 						key: '__all',
 						name: 'All cameras',
 						size: '',
+						rate: null as Rate | null,
 						software: timing.software,
 						hardware: timing.hardware,
 						total: true
@@ -77,6 +96,15 @@
 				]
 			: []
 	);
+	function fps(v: number | null | undefined): string {
+		return v == null ? '–' : `${v.toFixed(1)} fps`;
+	}
+	function setAhead(camera: string, on: boolean) {
+		const next = new Set(decodeAhead);
+		if (on) next.add(camera);
+		else next.delete(camera);
+		void save({ decode_ahead: [...next].sort() });
+	}
 	function ms(v: number | null | undefined): string {
 		return v == null ? '–' : `${v.toFixed(1)} ms`;
 	}
@@ -116,7 +144,7 @@
 		}
 	}
 
-	async function save(update: Record<string, boolean>) {
+	async function save(update: Record<string, boolean | string[]>) {
 		saving = true;
 		error = null;
 		try {
@@ -181,6 +209,23 @@
 				onchange={(v) => save({ hardware: v })}
 			/>
 		</SettingRow>
+		<SettingRow
+			label="Decode ahead, on two threads"
+			help={onDemand
+				? "For the cameras chosen here, each new frame is decoded as it arrives, on two threads of the camera's own, so whatever reads it finds the picture ready. A 4K frame takes longer to decode than it lasts at 30 frames a second, so one thread decoding as it goes falls behind; two keep up. A frame that is old by the time a thread is free is skipped."
+				: 'Only with "Decode a frame only when it is read" on: with it off, every frame is already decoded as it arrives, on the capture thread.'}
+		>
+			{#each cameras as camera (camera)}
+				{@const name = CAMERA_NAMES[camera] ?? camera}
+				<span class="ml-3 text-sm text-ink-muted first:ml-0">{name}</span>
+				<Switch
+					label={`Decode ${name}'s frames ahead`}
+					checked={decodeAhead.includes(camera)}
+					disabled={saving || !onDemand}
+					onchange={(v) => setAhead(camera, v)}
+				/>
+			{/each}
+		</SettingRow>
 	</Panel>
 
 	{#if hardware && hwStatus?.checked}
@@ -206,6 +251,8 @@
 						<tr>
 							<th>Camera</th>
 							<th>Frame</th>
+							<th class="num">Captured</th>
+							<th class="num">Decoded</th>
 							<th class="num">On the CPU</th>
 							<th class="num">Frames</th>
 							<th class="num">On the video unit</th>
@@ -221,6 +268,14 @@
 							<tr class={r.total ? 'font-medium' : ''}>
 								<td>{r.name}</td>
 								<td>{r.size}</td>
+								<td class="num">{r.total ? '' : fps(r.rate?.captured_fps)}</td>
+								<td class="num">
+									{r.total ? '' : fps(r.rate?.decoded_fps)}{#if r.rate?.ahead_dropped}{' '}
+										<span class="text-ink-muted"
+											>· {r.rate.ahead_dropped.toLocaleString()} left</span
+										>
+									{/if}
+								</td>
 								<td class="num">{ms(r.software.average_ms)}</td>
 								<td class="num text-ink-muted">
 									{r.software.frames.toLocaleString()}{#if r.software.failures}{' '}
@@ -244,10 +299,13 @@
 			</div>
 		</Panel>
 		<p class="mt-2 text-sm text-ink-muted">
-			Average time per frame, picture ready to use, since the backend started or the averages were
-			started again. For the video unit it splits into waiting for a free decoder, the decode
-			itself, and copying the picture out of the decoder's memory. Start them again after changing a
-			setting, so the averages are of one way of working.
+			Captured and Decoded are frames a second since the page last asked, every 3 seconds. Decoded
+			counts every decode, so it can top Captured when a frame is read again after its picture is
+			let go; "left" counts frames the decode-ahead threads were too busy to take. Then the average
+			time per frame, picture ready to use, since the backend started or the averages were started
+			again. For the video unit it splits into waiting for a free decoder, the decode itself, and
+			copying the picture out of the decoder's memory. Start them again after changing a setting, so
+			the averages are of one way of working.
 		</p>
 	{/if}
 	<p class="mt-3 text-sm text-ink-muted">
