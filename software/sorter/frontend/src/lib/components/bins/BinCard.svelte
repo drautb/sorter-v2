@@ -238,7 +238,12 @@
 	</button>
 	{#if setProgress && setProgress.total_needed > 0}
 		{@const isDone = setProgress.total_found >= setProgress.total_needed}
-		<div class="flex items-center gap-2">
+		<!-- To the set on Set progress, which lists what it still misses. -->
+		<a
+			href="/dashboard/sets?set={encodeURIComponent(setProgress.id)}"
+			class="group flex items-center gap-2 rounded-control focus-visible:outline-2 focus-visible:outline-primary"
+			title="Show this set's missing parts"
+		>
 			<div class="min-w-0 flex-1">
 				<ProgressBar
 					value={setProgress.total_found}
@@ -247,10 +252,10 @@
 					tone={isDone ? 'success' : 'primary'}
 				/>
 			</div>
-			<span class="num shrink-0 text-xs text-ink-muted">
+			<span class="num shrink-0 text-xs text-ink-muted group-hover:text-ink group-hover:underline">
 				{setProgress.total_found} / {setProgress.total_needed} parts
 			</span>
-		</div>
+		</a>
 	{/if}
 	<div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs text-ink-muted">
 		{#if !contentsLoaded}

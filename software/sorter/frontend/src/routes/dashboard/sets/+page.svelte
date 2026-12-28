@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
+	import { page } from '$app/state';
 	import { getMachinesContext, getMachineContext } from '$lib/machines/context';
 	import { getBackendHttpBase, machineHttpBaseUrlFromWsUrl } from '$lib/backend';
 	import ChevronDown from '@lucide/svelte/icons/chevron-down';
@@ -11,6 +12,8 @@
 	import EmptyState from '$lib/components/ui/EmptyState.svelte';
 	import PageHeader from '$lib/components/ui/PageHeader.svelte';
 	import Panel from '$lib/components/ui/Panel.svelte';
+	import ImageZoom from '$lib/components/ui/ImageZoom.svelte';
+	import PartImage from '$lib/components/ui/PartImage.svelte';
 	import ProgressBar from '$lib/components/ui/ProgressBar.svelte';
 	import Spinner from '$lib/components/ui/Spinner.svelte';
 
@@ -19,6 +22,7 @@
 		color_id: string | number;
 		part_name?: string | null;
 		color_name?: string | null;
+		img_url?: string | null;
 		quantity_needed: number;
 		quantity_found: number;
 	};
@@ -49,7 +53,11 @@
 
 	let data = $state<ProgressData | null>(null);
 	let error = $state<string | null>(null);
-	let expanded_sets = $state<Set<string>>(new Set());
+	// /dashboard/sets?set=<id> (from a bin on the Bins page): that set opened
+	// and scrolled to once the progress has loaded.
+	const focus_set = page.url.searchParams.get('set');
+	let expanded_sets = $state<Set<string>>(new Set(focus_set ? [focus_set] : []));
+	let focused = false;
 
 	function currentBackendBaseUrl(): string {
 		return (
@@ -72,6 +80,11 @@
 			if (!res.ok) throw new Error(`HTTP ${res.status}`);
 			data = await res.json();
 			error = null;
+			if (focus_set && !focused) {
+				focused = true;
+				await tick();
+				document.getElementById(`set-${focus_set}`)?.scrollIntoView({ block: 'start' });
+			}
 		} catch (e) {
 			error = e instanceof Error ? e.message : 'Failed to load';
 		}
@@ -128,8 +141,9 @@
 				{#each progress.sets as set_progress (set_progress.id)}
 					{@const is_expanded = expanded_sets.has(set_progress.id)}
 					{@const missing_parts = set_progress.parts.filter((p) => p.quantity_found < p.quantity_needed)}
-					<Panel flush class="h-full">
+					<Panel flush class="h-full {set_progress.id === focus_set ? 'ring-2 ring-primary' : ''}">
 						<button
+							id="set-{set_progress.id}"
 							type="button"
 							aria-expanded={is_expanded}
 							class="flex w-full items-start gap-3 px-(--pad-panel) py-4 text-left transition-colors hover:bg-hover"
@@ -170,6 +184,7 @@
 								<table class="data-table">
 									<thead>
 										<tr>
+											<th><span class="sr-only">Picture</span></th>
 											<th>Part</th>
 											<th>Color</th>
 											<th class="num">Found</th>
@@ -179,6 +194,11 @@
 									<tbody>
 										{#each missing_parts as part}
 											<tr>
+												<td class="w-14">
+													<ImageZoom src={part.img_url} label={part.part_name ?? part.part_num}>
+														<PartImage src={part.img_url} class="size-10" />
+													</ImageZoom>
+												</td>
 												<td>
 													<div class="num">{part.part_num}</div>
 													{#if part.part_name}<div class="text-ink-muted">{part.part_name}</div>{/if}

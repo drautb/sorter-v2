@@ -101,6 +101,8 @@ class SetProgressTracker:
                 "color_id": color_id,
                 "part_name": part.get("part_name"),
                 "color_name": part.get("color_name"),
+                # The part's picture (the entry's "img_url" is the set's).
+                "part_img_url": part.get("img_url"),
                 "quantity_needed": 0,
                 "quantity_found": 0,
             }
@@ -110,6 +112,8 @@ class SetProgressTracker:
                 entry["part_name"] = part.get("part_name")
             if not entry.get("color_name") and part.get("color_name"):
                 entry["color_name"] = part.get("color_name")
+            if not entry.get("part_img_url") and part.get("img_url"):
+                entry["part_img_url"] = part.get("img_url")
 
         entry["quantity_needed"] += int(part["quantity"])
         return entry
@@ -173,6 +177,7 @@ class SetProgressTracker:
                         "color_id": entry["color_id"],
                         "part_name": entry.get("part_name"),
                         "color_name": entry.get("color_name"),
+                        "img_url": entry.get("part_img_url"),
                         "quantity_needed": entry["quantity_needed"],
                         "quantity_found": entry["quantity_found"],
                     }

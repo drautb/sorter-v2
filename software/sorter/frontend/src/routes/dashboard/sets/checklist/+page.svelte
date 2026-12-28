@@ -7,6 +7,8 @@
 	import EmptyState from '$lib/components/ui/EmptyState.svelte';
 	import PageHeader from '$lib/components/ui/PageHeader.svelte';
 	import Panel from '$lib/components/ui/Panel.svelte';
+	import ImageZoom from '$lib/components/ui/ImageZoom.svelte';
+	import PartImage from '$lib/components/ui/PartImage.svelte';
 	import ProgressBar from '$lib/components/ui/ProgressBar.svelte';
 	import SegmentedControl from '$lib/components/ui/SegmentedControl.svelte';
 	import Spinner from '$lib/components/ui/Spinner.svelte';
@@ -22,6 +24,7 @@
 		color_id: string | number;
 		part_name?: string | null;
 		color_name?: string | null;
+		img_url?: string | null;
 		quantity_needed: number;
 		quantity_found: number;
 	};
@@ -237,6 +240,7 @@
 							<thead>
 								<tr>
 									<th class="w-10"><span class="sr-only">Done</span></th>
+									<th><span class="sr-only">Picture</span></th>
 									<th>Part</th>
 									<th>Color</th>
 									<th class="num">Found</th>
@@ -255,6 +259,11 @@
 												disabled={partComplete}
 												aria-label="Mark {part.part_num} as found"
 											/>
+										</td>
+										<td class="w-14">
+											<ImageZoom src={part.img_url} label={part.part_name ?? part.part_num}>
+												<PartImage src={part.img_url} class="size-10" />
+											</ImageZoom>
 										</td>
 										<td>
 											<div class="num font-medium text-ink">{part.part_num}</div>
