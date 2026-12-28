@@ -48,7 +48,8 @@ export type BinContents = {
 	recent_pieces: BinContentItem[];
 };
 
-export type SetProgressSummary = { total_needed: number; total_found: number; pct: number };
+// `id` is the set's category id: /dashboard/sets?set=<id> opens it.
+export type SetProgressSummary = { id: string; total_needed: number; total_found: number; pct: number };
 
 export type SetMeta = { name: string; set_num?: string; img_url?: string };
 

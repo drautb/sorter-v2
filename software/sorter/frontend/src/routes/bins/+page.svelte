@@ -271,6 +271,7 @@
 			for (const entry of sets) {
 				if (!entry || typeof entry.id !== 'string') continue;
 				next[entry.id] = {
+					id: entry.id,
 					total_needed: Number(entry.total_needed) || 0,
 					total_found: Number(entry.total_found) || 0,
 					pct: Number(entry.pct) || 0
